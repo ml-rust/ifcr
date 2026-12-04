@@ -2,20 +2,18 @@
 
 # ifcr
 
-<h3>IFC4, IFC4.3, and buildingSMART IDS 1.0 in pure Rust. Zero C++. Multi-backend.</h3>
+<h3>Read, write, and validate IFC building models in pure Rust.</h3>
 
 <p>
-Streaming ISO 10303-21 STEP parser, typed IFC schema graph and georeferencing, GPU-native transform and tessellation pipelines on <a href="https://github.com/ml-rust/numr">numr</a>, and ReDoS-safe IDS 1.0 validation.
+Open-source IFC4, IFC4.3, and IDS 1.0 library with no C++ or Python dependencies, built on <a href="https://github.com/ml-rust/numr">numr</a> for CPU and GPU execution.
 </p>
 
 <p>
   <a href="#crates"><strong>Crates</strong></a>
   ·
-  <a href="#what-works"><strong>What works</strong></a>
-  ·
   <a href="#backends"><strong>Backends</strong></a>
   ·
-  <a href="#quick-start"><strong>Quick Start</strong></a>
+  <a href="#quick-start"><strong>Example</strong></a>
   ·
   <a href="#building-from-source"><strong>Build</strong></a>
 </p>
@@ -40,61 +38,40 @@ Streaming ISO 10303-21 STEP parser, typed IFC schema graph and georeferencing, G
 
 </div>
 
-`ifcr` is a pure-Rust (`#![forbid(unsafe_code)]`) openBIM library for reading, writing, transforming, and validating IFC4 and IFC4.3 ADD2 models without C++, Python, or LGPL dependencies.
+`ifcr` is a pure-Rust library for working with openBIM files (`.ifc` and `.ids`). It lets you parse IFC4 and IFC4.3 models, inspect building hierarchy and properties, compute world transforms and meshes on CPU or GPU, and check models against buildingSMART IDS 1.0 rules.
 
-It forms the openBIM interchange layer of the `ml-rust` AEC stack. [aecr](https://github.com/ml-rust/aecr) uses `ifcr` for lossless IFC4.3 import/export and IDS validation, while [numr](https://github.com/ml-rust/numr) powers multi-backend world-matrix and geometry evaluation across CPU, CUDA, WebGPU, and WASM.
+- Pure Rust with no C++ bindings, no LGPL runtime, and no Python required.
+- Runs on CPU by default, with optional CUDA and WebGPU backends via [numr](https://github.com/ml-rust/numr), and builds without threads for WebAssembly (`--no-default-features`).
+- Used by [aecr](https://github.com/ml-rust/aecr) as its openBIM import, export, and validation layer.
 
-```text
-.ifc file → ifcr-step (SWAR index + CSR) → ifcr-schema (spatial + CRS) → ifcr-geom (numr GPU) → mesh / .aecr-cache
-                                                                       ↘ ifcr-ids (IDS 1.0 XML) → compliance report
-```
+Not supported yet:
 
-## No C++, no memory-map UB
-
-- **Safe streaming I/O**: Reads from `&[u8]` or any `Read + Seek` with chunked buffering. No `unsafe` and no `mmap` `SIGBUS` risk.
-- **Flat SoA and CSR layout**: Entity offsets, inverse references, spatial trees, and placement chains live in flat `u32` arrays with zero pointer chasing.
-- **Geodetic precision**: Depth-leveled `4x4` placement chains apply double-precision relative-to-center (`origin_shift_m`) offsets before narrowing to `F32` for WebGPU viewports.
-- **Hardened XML & regex**: `ifcr-ids` rejects `<!DOCTYPE` and `<!ENTITY` (XXE-safe) and compiles XSD `pattern` restrictions with a Thompson NFA (no catastrophic backtracking).
+- Complex boolean clipping and NURBS surface tessellation inside `ifcr-geom` (handled by [cadr](https://github.com/ml-rust/cadr)).
+- IDS 1.0 `Classification` and `Material` facets.
+- Unpacking `.ifczip` archives directly (pass the extracted `.ifc` stream).
 
 ## Crates
 
 | Crate | What it does |
 | --- | --- |
-| [`ifcr-step`](crates/ifcr-step) | 64-byte SWAR structural scanner, zero-alloc lexer, `HEADER` parser, flat `EntityIndex`, ISO 10303-21 escape decoder, `u32` CSR `InverseGraph`, and deterministic STEP writer |
-| [`ifcr-schema`](crates/ifcr-schema) | IFC4 / IFC4.3 version detection, 22-char base64 `IfcGuid`, `UnitContext`, flat CSR `SpatialTree`, `PropertyCache`, depth-leveled `PlacementTable`, and `IfcProjectedCRS` / `IfcMapConversion` |
-| [`ifcr-geom`](crates/ifcr-geom) | `numr::Runtime`-generic world-matrix evaluation (`F64`/`F32`), `IfcTriangulatedFaceSet` & `IfcExtrudedAreaSolid` tessellators, on-device `scatter_reduce` normals and AABBs, and `rkyv` `.aecr-cache` |
-| [`ifcr-ids`](crates/ifcr-ids) | Bounded XML pull reader, buildingSMART IDS 1.0 AST, Thompson-NFA XSD pattern matcher, and `Entity`, `Attribute`, `Property`, and `PartOf` facet validation |
-
-## What works
-
-| Capability | Module | Status |
-| --- | --- | --- |
-| Streaming STEP Part 21 index, parse, inverse CSR, write | `ifcr::step` | Works (CPU, optional `rayon`) |
-| IFC4 / IFC4.3 spatial tree, property sets, `IfcMapConversion` | `ifcr::schema` | Works (`EPSG:3375` tested) |
-| Batched world transforms, tessellation, normals, AABBs, `.aecr-cache` | `ifcr::geom` | Works (`CpuRuntime`, `CudaRuntime`, `WgpuRuntime`) |
-| buildingSMART IDS 1.0 XML validation | `ifcr::ids` | Works (`Entity`, `Attribute`, `Property`, `PartOf`) |
-
-### Not supported yet
-
-- `IfcBooleanClippingResult` and NURBS `IfcBSplineSurface` tessellation inside `ifcr-geom` (use [cadr](https://github.com/ml-rust/cadr) for exact B-Rep and NURBS evaluation).
-- IDS 1.0 `Classification` and `Material` facets.
-- Compressed `.ifczip` archive unpacking (pass the extracted `.ifc` stream).
+| [`ifcr-step`](crates/ifcr-step) | Read, index, and write ISO 10303-21 STEP files |
+| [`ifcr-schema`](crates/ifcr-schema) | Building spatial tree, GUIDs, units, properties, placements, and map coordinates |
+| [`ifcr-geom`](crates/ifcr-geom) | World transforms, mesh tessellation, normals, bounding boxes, and disk caching |
+| [`ifcr-ids`](crates/ifcr-ids) | Check IFC models against buildingSMART IDS 1.0 XML rules |
 
 ## Backends
 
-`ifcr` compiles cleanly with `--no-default-features` for `wasm32` targets.
-
-| Runtime | Feature | `F64` | `F32` | Notes |
-| --- | --- | --- | --- | --- |
-| `CpuRuntime` | `default` (`rayon`) or `--no-default-features` | Yes | Yes | Reference backend; single-threaded when `rayon` is off |
-| `CudaRuntime` | `cuda` | Yes | Yes | NVIDIA GPUs via `numr/cuda` |
-| `WgpuRuntime` | `wgpu` | Rejected cleanly | Yes | WebGPU (`Vulkan`, `Metal`, `DX12`) with 65,535-instance chunking |
+| Runtime | Feature | Precision | Notes |
+| --- | --- | --- | --- |
+| `CpuRuntime` | Default (`rayon`) or `--no-default-features` | `F64`, `F32` | Default backend; works on WebAssembly without `rayon` |
+| `CudaRuntime` | `cuda` | `F64`, `F32` | NVIDIA GPUs via `numr/cuda` |
+| `WgpuRuntime` | `wgpu` | `F32` | Vulkan, Metal, and DirectX 12 via `numr/wgpu` |
 
 ## Quick Start
 
 Requires Rust 1.95 or newer.
 
-Index a STEP file, read its spatial tree, and validate it against an IDS 1.0 specification:
+Read an IFC file, inspect its spatial structure, and check it against an IDS file:
 
 ```rust,no_run
 use std::fs::File;
@@ -117,31 +94,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Evaluate world placement matrices on any `numr::Runtime` (`CpuRuntime`, `CudaRuntime`, or `WgpuRuntime`):
-
-```rust,no_run
-use ifcr::geom::eval_world_matrices_shifted;
-use ifcr::schema::PlacementTable;
-use numr::dtype::DType;
-use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
-
-fn run(table: &PlacementTable) -> Result<(), Box<dyn std::error::Error>> {
-    let client = CpuClient::new(CpuDevice::new());
-    let origin_shift_m = [400_000.0, 350_000.0, 0.0];
-    let world = eval_world_matrices_shifted::<CpuRuntime>(&client, table, origin_shift_m, DType::F64)?;
-    println!("evaluated {} matrices", world.matrices.shape()[0]);
-    Ok(())
-}
-```
-
 ## Building from Source
 
 ```bash
 git clone https://github.com/ml-rust/ifcr.git
 cd ifcr
 cargo nextest run --workspace
-cargo nextest run --workspace --no-default-features
-cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## License
