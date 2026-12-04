@@ -1,0 +1,5 @@
+# Copy to .cargo/config.toml when developing against a local sibling numr checkout.
+# Never commit .cargo/config.toml or a Cargo.lock resolved with local path overrides.
+
+# [patch.crates-io]
+# numr = { path = "../numr" }

@@ -10,8 +10,16 @@ publish.workspace = true
 
 [dependencies]
 ifcr-schema = { workspace = true, default-features = false }
+ifcr-step = { workspace = true, default-features = false }
+numr = { workspace = true }
 rkyv = { workspace = true }
 thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["numr/rayon", "ifcr-schema/rayon", "ifcr-step/rayon"]
+cuda = ["numr/cuda"]
+wgpu = ["numr/wgpu"]
 
 [lints]
 workspace = true

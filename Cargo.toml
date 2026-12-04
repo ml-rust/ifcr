@@ -15,6 +15,7 @@ publish = true
 thiserror = "2.0"
 rayon = "1.12"
 rkyv = "0.8"
+numr = { version = "1.0", default-features = false }
 ifcr-step = { path = "crates/ifcr-step", version = "=0.1.0" }
 ifcr-schema = { path = "crates/ifcr-schema", version = "=0.1.0" }
 ifcr-geom = { path = "crates/ifcr-geom", version = "=0.1.0" }
@@ -49,12 +50,14 @@ exclude = [".agents/", "resource/", ".github/", "crates/"]
 [dependencies]
 ifcr-step = { workspace = true, default-features = false }
 ifcr-schema = { workspace = true, default-features = false }
-ifcr-geom = { workspace = true }
+ifcr-geom = { workspace = true, default-features = false }
 ifcr-ids = { workspace = true }
 
 [features]
 default = ["rayon"]
-rayon = ["ifcr-step/rayon", "ifcr-schema/rayon"]
+rayon = ["ifcr-step/rayon", "ifcr-schema/rayon", "ifcr-geom/rayon"]
+cuda = ["ifcr-geom/cuda"]
+wgpu = ["ifcr-geom/wgpu"]
 
 [lints]
 workspace = true
