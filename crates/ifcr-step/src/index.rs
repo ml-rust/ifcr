@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
+#[cfg(feature = "rayon")]
 use rayon::prelude::*;
 
 use crate::header::{Header, parse_header_span};
 use crate::lexer::{
-    BlockMasks, ScanState, TokenKind, build_block_masks, build_tail_masks, check_scan_state_eof,
-    find_last_record_boundary_with_state, match_exchange_marker, parse_u64_ascii, scan_record_end,
-    skip_ws_and_comments,
+    BlockMasks, ScanState, TokenKind, build_block_masks, build_tail_masks, check_max_string_bytes,
+    check_scan_state_eof, find_last_record_boundary_with_state, match_exchange_marker,
+    parse_u64_ascii, scan_record_end, skip_ws_and_comments,
 };
+use crate::value::{ParsedEntity, parse_entity, shift_offset};
 use crate::{DuplicateIdPolicy, ScanLimits, StepError};
 
 /// Sentinel entity type name stored in [`TypeTable`] for complex STEP entities such as
@@ -208,31 +210,65 @@ impl EntityIndex {
         let Some(span) = self.get(id) else {
             return Ok(None);
         };
-        reader
-            .seek(SeekFrom::Start(span.offset))
-            .map_err(|source| StepError::Io {
-                offset: span.offset,
-                source,
-            })?;
-        out.clear();
-        out.resize(span.len as usize, 0);
-        if let Err(source) = reader.read_exact(out) {
-            if source.kind() == ErrorKind::UnexpectedEof {
-                return Err(StepError::Truncated {
-                    offset: span.offset,
-                    context: "entity record read",
-                });
-            }
-            return Err(StepError::Io {
-                offset: span.offset,
-                source,
+        read_span_bytes(reader, span, out).map(Some)
+    }
+
+    /// Seeks, reads, and parses entity `id` into a [`ParsedEntity`], reusing `scratch`.
+    ///
+    /// Returns `Ok(None)` if `id` is not present in the index.
+    pub fn read_entity<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        id: u64,
+        limits: &ScanLimits,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Option<ParsedEntity>, StepError> {
+        let Some(span) = self.get(id) else {
+            return Ok(None);
+        };
+        if span.len as usize > limits.max_entity_bytes {
+            return Err(StepError::LimitExceeded {
+                kind: "max_entity_bytes",
+                actual: u64::from(span.len),
+                limit: limits.max_entity_bytes as u64,
             });
         }
-        Ok(Some(out.as_slice()))
+        let raw = read_span_bytes(reader, span, scratch)?;
+        parse_entity(raw, limits)
+            .map(Some)
+            .map_err(|err| shift_offset(err, span.offset))
     }
 }
 
-/// Indexes an in-memory STEP Part 21 byte slice using `rayon` parallel chunk scanning.
+fn read_span_bytes<'a, R: Read + Seek>(
+    reader: &mut R,
+    span: EntitySpan,
+    out: &'a mut Vec<u8>,
+) -> Result<&'a [u8], StepError> {
+    reader
+        .seek(SeekFrom::Start(span.offset))
+        .map_err(|source| StepError::Io {
+            offset: span.offset,
+            source,
+        })?;
+    out.clear();
+    out.resize(span.len as usize, 0);
+    if let Err(source) = reader.read_exact(out) {
+        if source.kind() == ErrorKind::UnexpectedEof {
+            return Err(StepError::Truncated {
+                offset: span.offset,
+                context: "entity record read",
+            });
+        }
+        return Err(StepError::Io {
+            offset: span.offset,
+            source,
+        });
+    }
+    Ok(out.as_slice())
+}
+
+/// Indexes an in-memory STEP Part 21 byte slice using parallel chunk scanning when `rayon` is enabled.
 pub fn index_bytes(bytes: &[u8], limits: &ScanLimits) -> Result<EntityIndex, StepError> {
     limits.validate()?;
     let total_len = bytes.len() as u64;
@@ -265,10 +301,13 @@ pub fn index_bytes(bytes: &[u8], limits: &ScanLimits) -> Result<EntityIndex, Ste
         }
     } else {
         let windows: Vec<&[u8]> = tail.chunks(chunk_step).collect();
+        #[cfg(feature = "rayon")]
         let spec: Vec<(Option<usize>, ScanState)> = windows
             .par_iter()
             .map(|w| find_last_record_boundary_with_state(w, ScanState::Normal))
             .collect();
+        #[cfg(not(feature = "rayon"))]
+        let spec: Vec<(Option<usize>, ScanState)> = Vec::new();
 
         let mut segments: Vec<(usize, usize)> = Vec::new();
         let mut cur_start = 0usize;
@@ -291,6 +330,7 @@ pub fn index_bytes(bytes: &[u8], limits: &ScanLimits) -> Result<EntityIndex, Ste
             win_offset += window.len();
         }
 
+        #[cfg(feature = "rayon")]
         let chunk_results: Vec<Result<SegmentChunk, StepError>> = segments
             .par_iter()
             .map(|&(s, e)| {
@@ -298,6 +338,11 @@ pub fn index_bytes(bytes: &[u8], limits: &ScanLimits) -> Result<EntityIndex, Ste
                 parse_segment(slice, after_header as u64 + s as u64, limits)
             })
             .collect();
+        #[cfg(not(feature = "rayon"))]
+        let chunk_results = segments.iter().map(|&(s, e)| {
+            let slice = tail.get(s..e).unwrap_or_default();
+            parse_segment(slice, after_header as u64 + s as u64, limits)
+        });
 
         for res in chunk_results {
             if tracker.merge(res?, limits)? {
@@ -747,7 +792,10 @@ impl SectionTracker {
         policy: DuplicateIdPolicy,
     ) -> Result<EntityIndex, StepError> {
         if !self.entities.is_empty() {
+            #[cfg(feature = "rayon")]
             self.entities.par_sort_unstable_by_key(|e| (e.id, e.offset));
+            #[cfg(not(feature = "rayon"))]
+            self.entities.sort_unstable_by_key(|e| (e.id, e.offset));
             match policy {
                 DuplicateIdPolicy::Error => {
                     let mut first_dup: Option<(u64, u64, u64)> = None;
@@ -1217,14 +1265,7 @@ impl<'a> EntityBodyScanner<'a> {
 
     fn check_string_limit(&self, open: usize, close: usize) -> Result<(), StepError> {
         let span_len = close.saturating_sub(open + 1);
-        if span_len > self.limits.max_string_bytes {
-            return Err(StepError::LimitExceeded {
-                kind: "max_string_bytes",
-                actual: span_len as u64,
-                limit: self.limits.max_string_bytes as u64,
-            });
-        }
-        Ok(())
+        check_max_string_bytes(span_len, self.limits.max_string_bytes)
     }
 }
 
