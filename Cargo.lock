@@ -360,6 +360,7 @@ name = "ifcr-ids"
 version = "0.1.0"
 dependencies = [
  "ifcr-schema",
+ "ifcr-step",
  "thiserror",
 ]
 
