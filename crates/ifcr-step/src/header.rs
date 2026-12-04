@@ -1,4 +1,4 @@
-use crate::lexer::{Lexer, Token, TokenKind, unescape_step_string};
+use crate::lexer::{Lexer, Token, TokenKind, unescape_step_string_with_limit};
 use crate::{ScanLimits, StepError};
 
 /// `FILE_DESCRIPTION` entity from the STEP Part 21 `HEADER` section.
@@ -134,6 +134,7 @@ fn parse_header_internal(
         lexer: Lexer::with_limits(hdr_slice, limits),
         hdr_start,
         max_header_bytes: limits.max_header_bytes,
+        max_string_bytes: limits.max_string_bytes,
         capped,
         depth: 0,
         max_nesting_depth: limits.max_nesting_depth,
@@ -270,6 +271,7 @@ struct HeaderCursor<'a> {
     lexer: Lexer<'a>,
     hdr_start: usize,
     max_header_bytes: usize,
+    max_string_bytes: usize,
     capped: bool,
     depth: usize,
     max_nesting_depth: usize,
@@ -372,7 +374,7 @@ impl<'a> HeaderCursor<'a> {
 
     fn expect_string(&mut self) -> Result<String, StepError> {
         let tok = self.expect(TokenKind::String, "expected string literal in HEADER")?;
-        decode_header_string(tok)
+        decode_header_string(tok, self.max_string_bytes)
     }
 
     fn expect_string_list(&mut self) -> Result<Vec<String>, StepError> {
@@ -385,7 +387,7 @@ impl<'a> HeaderCursor<'a> {
                 return Ok(items);
             }
             TokenKind::String => {
-                items.push(decode_header_string(first)?);
+                items.push(decode_header_string(first, self.max_string_bytes)?);
             }
             _ => {
                 return Err(StepError::Syntax {
@@ -463,12 +465,12 @@ fn next_pre_token<'a>(
     }
 }
 
-fn decode_header_string(tok: Token<'_>) -> Result<String, StepError> {
+fn decode_header_string(tok: Token<'_>, max_string_bytes: usize) -> Result<String, StepError> {
     let inner = tok.string_inner().ok_or(StepError::Syntax {
         offset: tok.offset as u64,
         detail: "expected string literal",
     })?;
-    unescape_step_string(inner).map_err(|err| match err {
+    unescape_step_string_with_limit(inner, max_string_bytes).map_err(|err| match err {
         StepError::Syntax { offset, detail } => StepError::Syntax {
             offset: tok.offset as u64 + offset,
             detail,
