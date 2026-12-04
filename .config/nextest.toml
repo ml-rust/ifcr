@@ -1,0 +1,6 @@
+[test-groups]
+gpu = { max-threads = 4 }
+
+[[profile.default.overrides]]
+filter = 'test(/cuda|wgpu/)'
+test-group = 'gpu'
