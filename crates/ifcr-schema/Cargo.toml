@@ -1,0 +1,16 @@
+[package]
+name = "ifcr-schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Typed IFC4 and IFC4.3 ADD2 schema codecs and georeferencing"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ifcr-step = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

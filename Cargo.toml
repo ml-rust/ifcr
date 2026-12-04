@@ -1,0 +1,66 @@
+[workspace]
+members = ["crates/*"]
+default-members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ml-rust/ifcr"
+publish = true
+
+[workspace.dependencies]
+thiserror = "2.0"
+rayon = "1.12"
+rkyv = "0.8"
+ifcr-step = { path = "crates/ifcr-step", version = "=0.1.0" }
+ifcr-schema = { path = "crates/ifcr-schema", version = "=0.1.0" }
+ifcr-geom = { path = "crates/ifcr-geom", version = "=0.1.0" }
+ifcr-ids = { path = "crates/ifcr-ids", version = "=0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+
+[package]
+name = "ifcr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust streaming ISO 10303-21 STEP, IFC4/IFC4.3, and IDS library"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["ifc", "bim", "step", "openbim", "cad"]
+categories = ["parsing", "science"]
+publish.workspace = true
+exclude = [".agents/", "resource/", ".github/", "crates/"]
+
+[dependencies]
+ifcr-step = { workspace = true }
+ifcr-schema = { workspace = true }
+ifcr-geom = { workspace = true }
+ifcr-ids = { workspace = true }
+
+[lints]
+workspace = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
