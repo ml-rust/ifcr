@@ -1,22 +1,18 @@
-//! Fast IFC extrusion/mesh tessellation and lazy B-Rep hydration cache.
+//! Fast IFC extrusion/mesh tessellation, `numr` GPU transforms, and `.aecr-cache` storage.
 
-/// Level-of-detail tier for streamed IFC geometry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeshLod {
-    /// Coarse bounding proxy for distant frustum tiles.
-    Lod0,
-    /// Fast pure-Rust extrusion and triangulated face set preview.
-    Lod1,
-    /// Full curved and boolean-evaluated B-Rep tessellation.
-    Lod2,
-}
+mod cache;
+mod config;
+mod error;
+mod mesh;
+mod polygon;
+mod step_io;
+mod transforms;
 
-#[cfg(test)]
-mod tests {
-    use super::MeshLod;
-
-    #[test]
-    fn lod_variants_are_distinct() {
-        assert_ne!(MeshLod::Lod0, MeshLod::Lod2);
-    }
-}
+pub use cache::{
+    ArchivedMeshCache, CACHE_FORMAT_VERSION, CACHE_MAGIC, MeshCache, access_mesh_cache,
+    align_cache_bytes, load_mesh_buffer, read_cache_bytes,
+};
+pub use config::{MeshLod, TessellationConfig};
+pub use error::GeomError;
+pub use mesh::{HostMeshChunk, MeshBuffer, tessellate_products_bytes, tessellate_products_reader};
+pub use transforms::{eval_product_matrices, eval_world_matrices, eval_world_matrices_shifted};
