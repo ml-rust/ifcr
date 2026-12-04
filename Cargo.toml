@@ -47,10 +47,14 @@ publish.workspace = true
 exclude = [".agents/", "resource/", ".github/", "crates/"]
 
 [dependencies]
-ifcr-step = { workspace = true }
-ifcr-schema = { workspace = true }
+ifcr-step = { workspace = true, default-features = false }
+ifcr-schema = { workspace = true, default-features = false }
 ifcr-geom = { workspace = true }
 ifcr-ids = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["ifcr-step/rayon", "ifcr-schema/rayon"]
 
 [lints]
 workspace = true

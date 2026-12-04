@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-ifcr-schema = { workspace = true }
+ifcr-schema = { workspace = true, default-features = false }
 thiserror = { workspace = true }
 
 [lints]
