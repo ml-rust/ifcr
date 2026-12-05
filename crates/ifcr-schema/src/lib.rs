@@ -1,7 +1,8 @@
-//! Typed IFC4 and IFC4.3 ADD2 schema codecs, spatial/placement tables, and georeferencing.
+//! Typed IFC4 and IFC4.3 ADD2 schema codecs, spatial/placement tables, georeferencing, and export.
 
 mod crs;
 mod error;
+mod export;
 mod guid;
 mod placement;
 mod props;
@@ -16,6 +17,10 @@ pub use crs::{
     extract_georeferencing_with_units_reader,
 };
 pub use error::SchemaError;
+pub use export::{
+    ElementArgs, IfcLengthUnit, IfcModelBuilder, IfcModelConfig, OpeningFillArgs, PropertySpec,
+    PropertyValueSpec, QuantitySpec,
+};
 pub use guid::IfcGuid;
 pub use placement::{
     NO_PARENT, PlacementTable, build_placement_table_bytes, build_placement_table_reader,
