@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+### Added
+
+- `ifcr-geom`: add IFC4.3 tessellation for `IFCFACETEDBREP`, `IFCPOLYGONALFACESET`, `IFCSWEPTDISKSOLID` (Rotation-Minimizing Frame), `IFCREVOLVEDAREASOLID`, and `IFCBOOLEANRESULT`/`IFCBOOLEANCLIPPINGRESULT` (half-space caps and solid CSG).
+- `ifcr-geom`: add `f64` geodetic `origin_shift_m` subtraction before `f32` vertex emission across `TessellationConfig`, `MeshBuffer`, and `ArchivedMeshCache`.
+- `ifcr::zip`: add pure-Rust `flate2` Deflate (`method 8`) and `Stored` (`method 0`) ZIP streaming (`ZipArchiveReader`, `ZipArchiveWriter`, `.ifcZIP` helpers) with IEEE CRC-32 and zip-bomb limits.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added
@@ -19,5 +27,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: streaming ISO 10303-21 STEP reader/writer, IFC4/IFC4.3 ADD2 schema and `IfcMapConversion`, fast preview mesh extraction, and buildingSMART IDS 1.0 validator.
 
-[Unreleased]: https://github.com/ml-rust/ifcr/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ml-rust/ifcr/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ml-rust/ifcr/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ml-rust/ifcr/releases/tag/v0.3.0
