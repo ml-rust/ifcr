@@ -214,6 +214,8 @@ impl ArchivedMeshCache {
         let element_ids: Vec<u64> = self.element_ids.iter().map(|v| v.to_native()).collect();
         let placement_slots = vec![NO_PARENT; k];
 
+        let origin_shift_m = self.origin_shift_m();
+
         if n == 0 {
             return Ok(MeshBuffer {
                 positions: Tensor::<R>::empty(&[0, 3], DType::F32, device)?,
@@ -223,6 +225,7 @@ impl ArchivedMeshCache {
                 element_ids,
                 vertex_element: Tensor::<R>::empty(&[0], DType::I32, device)?,
                 placement_slots,
+                origin_shift_m,
             });
         }
 
@@ -261,6 +264,7 @@ impl ArchivedMeshCache {
             element_ids,
             vertex_element,
             placement_slots,
+            origin_shift_m,
         })
     }
 }

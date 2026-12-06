@@ -48,6 +48,7 @@ publish.workspace = true
 exclude = [".agents/", "resource/", ".github/", "crates/"]
 
 [dependencies]
+flate2 = "1"
 ifcr-step = { workspace = true, default-features = false }
 ifcr-schema = { workspace = true, default-features = false }
 ifcr-geom = { workspace = true, default-features = false }
@@ -62,6 +63,7 @@ fluxbench = "0.2"
 [[bench]]
 name = "aecr_cache_50k"
 harness = false
+test = false
 
 [features]
 default = ["rayon"]

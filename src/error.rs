@@ -26,6 +26,12 @@ pub enum IfcError {
         /// Explanation of the cache error.
         detail: String,
     },
+    /// Malformed, corrupted, truncated, or unsupported ZIP / `.ifcZIP` archive.
+    #[error("ZIP archive error: {detail}")]
+    Zip {
+        /// Explanation of the ZIP archive error.
+        detail: String,
+    },
     /// Requested `GlobalId` does not exist in the opened `.aecr-cache` index.
     #[error("element not found in cache: {global_id}")]
     NotFound {

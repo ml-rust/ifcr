@@ -1,27 +1,28 @@
 use std::io::{Read, Seek};
 
-use ifcr_schema::{NO_PARENT, PlacementTable};
+use ifcr_schema::{NO_PARENT, PlacementTable, UnitContext};
 use ifcr_step::{
     COMPLEX_TYPE_NAME, EntityIndex, EntityRecord, InverseGraph, ScanLimits, StepValue,
 };
 use numr::dtype::DType;
 use numr::ops::{
-    BinaryOps, IndexingOps, ReduceOps, ScalarOps, ScatterReduceOp, ShapeOps, TensorOps, UnaryOps,
-    UtilityOps,
+    BinaryOps, IndexingOps, ReduceOps, ScalarOps, ScatterReduceOp, ShapeOps, TensorOps,
+    TypeConversionOps, UnaryOps, UtilityOps,
 };
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
 use crate::config::TessellationConfig;
 use crate::error::GeomError;
-use crate::polygon::normalize_and_triangulate_polygon;
+use crate::profile::{SweptProfile2D, read_swept_profile_2d};
 use crate::step_io::{
-    EntityReader, IDENTITY_MAT4, cross3, det3_mat4, invalid_geom, inverse_rigid_mat4, mul_mat4,
-    normalize3, opt_entity_ref, opt_string, read_axis2_placement_2d, read_axis2_placement_3d,
-    read_cartesian_point_2d, read_cartesian_transform_op, read_direction, req_entity_ref,
-    req_entity_ref_list, req_list, req_real, transform_point3, value_as_i64, value_as_real,
+    EntityReader, IDENTITY_MAT4, cross3, invalid_geom, inverse_rigid_mat4, mul_mat4, normalize3,
+    opt_entity_ref, opt_string, parse_pn_index_at, read_axis2_placement_3d,
+    read_cartesian_transform_op, read_direction, read_point_list_3d_m, req_entity_ref,
+    req_entity_ref_list, req_list, req_real, resolve_face_index, value_as_i64,
 };
 use crate::transforms::validate_float_compute_dtype;
+use crate::trimesh::TriMesh;
 
 /// Device-resident triangulated mesh batch across `K` IFC elements on runtime `R`.
 #[derive(Debug, Clone)]
@@ -40,6 +41,8 @@ pub struct MeshBuffer<R: Runtime> {
     pub vertex_element: Tensor<R>,
     /// Dense [`PlacementTable`] slot for each element (`K`), or [`NO_PARENT`] when unplaced.
     pub placement_slots: Vec<u32>,
+    /// Relative-to-center (RTC) origin shift in meters subtracted in `f64` before `F32` narrowing.
+    pub origin_shift_m: [f64; 3],
 }
 
 impl<R: Runtime> MeshBuffer<R> {
@@ -80,6 +83,167 @@ impl<R: Runtime<DType = DType>> MeshBuffer<R> {
             element_ids: Vec::new(),
             vertex_element: Tensor::<R>::empty(&[0], DType::I32, device)?,
             placement_slots: Vec::new(),
+            origin_shift_m: [0.0; 3],
+        })
+    }
+
+    /// Tags this [`MeshBuffer`] with a relative-to-center `origin_shift_m` metadata offset.
+    pub fn with_origin_shift(mut self, origin_shift_m: [f64; 3]) -> Result<Self, GeomError> {
+        if !origin_shift_m.iter().all(|v| v.is_finite()) {
+            return Err(GeomError::InvalidGeometry {
+                entity_id: 0,
+                entity_type: "MESH_BUFFER".to_owned(),
+                detail: "origin_shift_m components must be finite",
+            });
+        }
+        self.origin_shift_m = origin_shift_m;
+        Ok(self)
+    }
+
+    /// Applies `[K, 4, 4]` per-element transforms to local positions, subtracts `origin_shift_m`
+    /// in the buffer's active compute dtype (`F64` preserves sub-millimeter precision on geodetic
+    /// coordinates), recomputes area-weighted unit vertex normals, and computes `[K, 6]` AABBs.
+    pub fn apply_world_transforms_shifted(
+        &self,
+        client: &R::Client,
+        element_matrices: &Tensor<R>,
+        origin_shift_m: [f64; 3],
+    ) -> Result<MeshBuffer<R>, GeomError>
+    where
+        R::Client: TensorOps<R> + ScalarOps<R>,
+    {
+        if !origin_shift_m.iter().all(|v| v.is_finite()) {
+            return Err(GeomError::InvalidGeometry {
+                entity_id: 0,
+                entity_type: "MESH_BUFFER".to_owned(),
+                detail: "origin_shift_m components must be finite",
+            });
+        }
+        let transformed = self.apply_world_transforms(client, element_matrices)?;
+        if origin_shift_m == [0.0; 3] {
+            return Ok(transformed);
+        }
+        transformed.subtract_origin_shift(client, origin_shift_m)
+    }
+
+    /// Subtracts `origin_shift_m` in `F64` (when the buffer holds `F64` positions) and narrows
+    /// `positions`, `normals`, and `aabbs` to `F32` on device with zero geodetic jitter.
+    pub fn narrow_to_f32_shifted(
+        &self,
+        client: &R::Client,
+        origin_shift_m: [f64; 3],
+    ) -> Result<MeshBuffer<R>, GeomError>
+    where
+        R::Client: TensorOps<R> + ScalarOps<R>,
+    {
+        if !origin_shift_m.iter().all(|v| v.is_finite()) {
+            return Err(GeomError::InvalidGeometry {
+                entity_id: 0,
+                entity_type: "MESH_BUFFER".to_owned(),
+                detail: "origin_shift_m components must be finite",
+            });
+        }
+        validate_float_compute_dtype::<R>(DType::F32)?;
+        let shifted = if origin_shift_m == [0.0; 3] {
+            self.clone()
+        } else {
+            self.subtract_origin_shift(client, origin_shift_m)?
+        };
+        if shifted.positions.dtype() == DType::F32 {
+            return Ok(shifted);
+        }
+        let positions = if shifted.is_empty() {
+            Tensor::<R>::empty(&[0, 3], DType::F32, client.device())?
+        } else {
+            client.cast(&shifted.positions, DType::F32)?
+        };
+        let normals = if shifted.is_empty() {
+            Tensor::<R>::empty(&[0, 3], DType::F32, client.device())?
+        } else {
+            client.cast(&shifted.normals, DType::F32)?
+        };
+        let aabbs = if shifted.element_ids.is_empty() {
+            Tensor::<R>::empty(&[0, 6], DType::F32, client.device())?
+        } else {
+            client.cast(&shifted.aabbs, DType::F32)?
+        };
+        Ok(MeshBuffer {
+            positions,
+            normals,
+            indices: shifted.indices,
+            aabbs,
+            element_ids: shifted.element_ids,
+            vertex_element: shifted.vertex_element,
+            placement_slots: shifted.placement_slots,
+            origin_shift_m: shifted.origin_shift_m,
+        })
+    }
+
+    fn subtract_origin_shift(
+        &self,
+        client: &R::Client,
+        origin_shift_m: [f64; 3],
+    ) -> Result<MeshBuffer<R>, GeomError>
+    where
+        R::Client: TensorOps<R> + ScalarOps<R>,
+    {
+        let dtype = self.positions.dtype();
+        validate_float_compute_dtype::<R>(dtype)?;
+        let total_shift = [
+            self.origin_shift_m[0] + origin_shift_m[0],
+            self.origin_shift_m[1] + origin_shift_m[1],
+            self.origin_shift_m[2] + origin_shift_m[2],
+        ];
+        if self.is_empty() {
+            let aabbs = if self.element_ids.is_empty() {
+                self.aabbs.clone()
+            } else {
+                subtract_shift_6(client, &self.aabbs, origin_shift_m, dtype)?
+            };
+            return Ok(MeshBuffer {
+                positions: self.positions.clone(),
+                normals: self.normals.clone(),
+                indices: self.indices.clone(),
+                aabbs,
+                element_ids: self.element_ids.clone(),
+                vertex_element: self.vertex_element.clone(),
+                placement_slots: self.placement_slots.clone(),
+                origin_shift_m: total_shift,
+            });
+        }
+
+        let shift_3 = match dtype {
+            DType::F64 => Tensor::<R>::from_slice(&origin_shift_m, &[1, 3], client.device())?,
+            DType::F32 => {
+                let s32 = [
+                    origin_shift_m[0] as f32,
+                    origin_shift_m[1] as f32,
+                    origin_shift_m[2] as f32,
+                ];
+                Tensor::<R>::from_slice(&s32, &[1, 3], client.device())?
+            }
+            _ => {
+                return Err(GeomError::UnsupportedDType {
+                    dtype,
+                    runtime: R::name(),
+                });
+            }
+        };
+        let positions = client.sub(&self.positions, &shift_3)?;
+        let aabbs = if self.element_ids.is_empty() {
+            self.aabbs.clone()
+        } else {
+            subtract_shift_6(client, &self.aabbs, origin_shift_m, dtype)?
+        };
+        Ok(MeshBuffer {
+            positions,
+            normals: self.normals.clone(),
+            indices: self.indices.clone(),
+            aabbs,
+            element_ids: self.element_ids.clone(),
+            vertex_element: self.vertex_element.clone(),
+            placement_slots: self.placement_slots.clone(),
+            origin_shift_m: total_shift,
         })
     }
 
@@ -152,6 +316,7 @@ impl<R: Runtime<DType = DType>> MeshBuffer<R> {
                 element_ids: self.element_ids.clone(),
                 vertex_element: self.vertex_element.clone(),
                 placement_slots: self.placement_slots.clone(),
+                origin_shift_m: self.origin_shift_m,
             });
         }
 
@@ -181,8 +346,35 @@ impl<R: Runtime<DType = DType>> MeshBuffer<R> {
             element_ids: self.element_ids.clone(),
             vertex_element: self.vertex_element.clone(),
             placement_slots: self.placement_slots.clone(),
+            origin_shift_m: self.origin_shift_m,
         })
     }
+}
+
+fn subtract_shift_6<R: Runtime<DType = DType>>(
+    client: &R::Client,
+    aabbs: &Tensor<R>,
+    shift: [f64; 3],
+    dtype: DType,
+) -> Result<Tensor<R>, GeomError>
+where
+    R::Client: TensorOps<R>,
+{
+    let shift6_f64 = [shift[0], shift[1], shift[2], shift[0], shift[1], shift[2]];
+    let shift6_t = match dtype {
+        DType::F64 => Tensor::<R>::from_slice(&shift6_f64, &[1, 6], client.device())?,
+        DType::F32 => {
+            let s32 = shift6_f64.map(|v| v as f32);
+            Tensor::<R>::from_slice(&s32, &[1, 6], client.device())?
+        }
+        _ => {
+            return Err(GeomError::UnsupportedDType {
+                dtype,
+                runtime: R::name(),
+            });
+        }
+    };
+    Ok(client.sub(aabbs, &shift6_t)?)
 }
 
 fn recompute_world_normals<R: Runtime<DType = DType>>(
@@ -333,12 +525,38 @@ impl HostMeshChunk {
         self.upload_with_dtype(device, DType::F32)
     }
 
+    /// Uploads this host chunk to `device` as `F32` tensors tagged with `origin_shift_m`.
+    pub fn upload_shifted<R: Runtime<DType = DType>>(
+        &self,
+        device: &R::Device,
+        origin_shift_m: [f64; 3],
+    ) -> Result<MeshBuffer<R>, GeomError> {
+        self.upload_with_dtype_and_shift(device, DType::F32, origin_shift_m)
+    }
+
     /// Uploads this host chunk to `device` with float `dtype` (`F32` or `F64`).
     pub fn upload_with_dtype<R: Runtime<DType = DType>>(
         &self,
         device: &R::Device,
         dtype: DType,
     ) -> Result<MeshBuffer<R>, GeomError> {
+        self.upload_with_dtype_and_shift(device, dtype, [0.0; 3])
+    }
+
+    /// Uploads this host chunk to `device` with float `dtype` and RTC `origin_shift_m`.
+    pub fn upload_with_dtype_and_shift<R: Runtime<DType = DType>>(
+        &self,
+        device: &R::Device,
+        dtype: DType,
+        origin_shift_m: [f64; 3],
+    ) -> Result<MeshBuffer<R>, GeomError> {
+        if !origin_shift_m.iter().all(|v| v.is_finite()) {
+            return Err(GeomError::InvalidGeometry {
+                entity_id: 0,
+                entity_type: "MESH_BUFFER".to_owned(),
+                detail: "origin_shift_m components must be finite",
+            });
+        }
         validate_float_compute_dtype::<R>(dtype)?;
         validate_host_chunk_shapes(self)?;
 
@@ -355,6 +573,7 @@ impl HostMeshChunk {
                 element_ids: self.element_ids.clone(),
                 vertex_element: Tensor::<R>::empty(&[0], DType::I32, device)?,
                 placement_slots: self.placement_slots.clone(),
+                origin_shift_m,
             });
         }
 
@@ -399,6 +618,7 @@ impl HostMeshChunk {
             element_ids: self.element_ids.clone(),
             vertex_element,
             placement_slots: self.placement_slots.clone(),
+            origin_shift_m,
         })
     }
 }
@@ -448,8 +668,13 @@ pub fn tessellate_products_bytes(
     config: &TessellationConfig,
     limits: &ScanLimits,
 ) -> Result<HostMeshChunk, GeomError> {
+    let angle_to_radians = if index.types.id_of("IFCREVOLVEDAREASOLID").is_some() {
+        UnitContext::from_bytes(bytes, index, limits)?.angle_to_radians
+    } else {
+        1.0
+    };
     let mut reader = EntityReader::from_bytes(bytes, index, limits);
-    tessellate_products_impl(&mut reader, inverse, placements, config)
+    tessellate_products_impl(&mut reader, inverse, placements, angle_to_radians, config)
 }
 
 /// Tessellates all `IfcProduct` shapes from a seekable STEP stream into a [`HostMeshChunk`].
@@ -461,8 +686,19 @@ pub fn tessellate_products_reader<R: Read + Seek>(
     config: &TessellationConfig,
     limits: &ScanLimits,
 ) -> Result<HostMeshChunk, GeomError> {
+    let angle_to_radians = if index.types.id_of("IFCREVOLVEDAREASOLID").is_some() {
+        UnitContext::from_reader(reader, index, limits)?.angle_to_radians
+    } else {
+        1.0
+    };
     let mut ent_reader = EntityReader::from_reader(reader, index, limits);
-    tessellate_products_impl(&mut ent_reader, inverse, placements, config)
+    tessellate_products_impl(
+        &mut ent_reader,
+        inverse,
+        placements,
+        angle_to_radians,
+        config,
+    )
 }
 
 #[derive(Default)]
@@ -484,6 +720,7 @@ fn tessellate_products_impl<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     inverse: &InverseGraph,
     placements: &PlacementTable,
+    angle_to_radians: f64,
     config: &TessellationConfig,
 ) -> Result<HostMeshChunk, GeomError> {
     config.validate()?;
@@ -495,10 +732,18 @@ fn tessellate_products_impl<R: Read + Seek>(
             detail: "length_to_meters must be finite and positive",
         });
     }
+    if !angle_to_radians.is_finite() || angle_to_radians <= 0.0 {
+        return Err(GeomError::InvalidGeometry {
+            entity_id: 0,
+            entity_type: "UNIT".to_owned(),
+            detail: "angle_to_radians must be finite and positive",
+        });
+    }
 
     let product_pairs = collect_product_shapes(reader, inverse)?;
     let mut chunk = HostMeshChunk::new();
     let mut elem = ElementGeomBuilder::default();
+    let shift = config.origin_shift_m;
 
     for (product_id, pds_id) in product_pairs {
         elem.clear();
@@ -515,6 +760,7 @@ fn tessellate_products_impl<R: Read + Seek>(
                 IDENTITY_MAT4,
                 0,
                 scale,
+                angle_to_radians,
                 config,
                 &mut elem,
             )?;
@@ -555,9 +801,10 @@ fn tessellate_products_impl<R: Read + Seek>(
 
         for (p, nrm) in elem.positions.iter().zip(elem.normals.iter()) {
             for axis in 0..3 {
-                min_pt[axis] = min_pt[axis].min(p[axis]);
-                max_pt[axis] = max_pt[axis].max(p[axis]);
-                chunk.positions_f32.push(p[axis] as f32);
+                let shifted = p[axis] - shift[axis];
+                min_pt[axis] = min_pt[axis].min(shifted);
+                max_pt[axis] = max_pt[axis].max(shifted);
+                chunk.positions_f32.push(shifted as f32);
                 chunk.normals_f32.push(nrm[axis] as f32);
             }
             chunk.vertex_element.push(elem_idx);
@@ -633,6 +880,7 @@ fn traverse_representation<R: Read + Seek>(
     xform: [f64; 16],
     depth: usize,
     length_to_meters: f64,
+    angle_to_radians: f64,
     config: &TessellationConfig,
     out: &mut ElementGeomBuilder,
 ) -> Result<(), GeomError> {
@@ -655,6 +903,7 @@ fn traverse_representation<R: Read + Seek>(
             xform,
             depth,
             length_to_meters,
+            angle_to_radians,
             config,
             out,
         )?;
@@ -683,90 +932,122 @@ fn traverse_item<R: Read + Seek>(
     xform: [f64; 16],
     depth: usize,
     length_to_meters: f64,
+    angle_to_radians: f64,
     config: &TessellationConfig,
     out: &mut ElementGeomBuilder,
 ) -> Result<(), GeomError> {
     let rec = reader.read_simple(source_id, item_id)?;
-    match rec.type_name.as_str() {
-        "IFCMAPPEDITEM" => {
-            let next_depth = depth + 1;
-            if next_depth > config.max_repr_depth {
-                return Err(GeomError::LimitExceeded {
-                    kind: "max_repr_depth",
-                    actual: next_depth as u64,
-                    limit: config.max_repr_depth as u64,
-                });
-            }
-            let map_id = req_entity_ref(&rec, 0)?;
-            let target_id = opt_entity_ref(&rec, 1)?;
-            let map_rec = reader.read_simple(rec.id, map_id)?;
-            if map_rec.type_name != "IFCREPRESENTATIONMAP" {
-                return Err(invalid_geom(
-                    map_rec.id,
-                    &map_rec.type_name,
-                    "MappingSource must reference IfcRepresentationMap",
-                ));
-            }
-            let origin_id = req_entity_ref(&map_rec, 0)?;
-            let mapped_repr_id = req_entity_ref(&map_rec, 1)?;
-            let m_origin =
-                read_axis2_placement_3d(reader, map_rec.id, origin_id, length_to_meters)?;
-            let m_target = match target_id {
-                Some(id) => read_cartesian_transform_op(reader, rec.id, id, length_to_meters)?,
-                None => IDENTITY_MAT4,
-            };
-            let m_item = mul_mat4(m_target, inverse_rigid_mat4(m_origin));
-            let next_xform = mul_mat4(xform, m_item);
-            traverse_representation(
-                reader,
-                map_rec.id,
-                mapped_repr_id,
-                next_xform,
-                next_depth,
-                length_to_meters,
-                config,
-                out,
-            )
+    if rec.type_name == "IFCMAPPEDITEM" {
+        let next_depth = depth + 1;
+        if next_depth > config.max_repr_depth {
+            return Err(GeomError::LimitExceeded {
+                kind: "max_repr_depth",
+                actual: next_depth as u64,
+                limit: config.max_repr_depth as u64,
+            });
         }
+        let map_id = req_entity_ref(&rec, 0)?;
+        let target_id = opt_entity_ref(&rec, 1)?;
+        let map_rec = reader.read_simple(rec.id, map_id)?;
+        if map_rec.type_name != "IFCREPRESENTATIONMAP" {
+            return Err(invalid_geom(
+                map_rec.id,
+                &map_rec.type_name,
+                "MappingSource must reference IfcRepresentationMap",
+            ));
+        }
+        let origin_id = req_entity_ref(&map_rec, 0)?;
+        let mapped_repr_id = req_entity_ref(&map_rec, 1)?;
+        let m_origin = read_axis2_placement_3d(reader, map_rec.id, origin_id, length_to_meters)?;
+        let m_target = match target_id {
+            Some(id) => read_cartesian_transform_op(reader, rec.id, id, length_to_meters)?,
+            None => IDENTITY_MAT4,
+        };
+        let m_item = mul_mat4(m_target, inverse_rigid_mat4(m_origin));
+        let next_xform = mul_mat4(xform, m_item);
+        return traverse_representation(
+            reader,
+            map_rec.id,
+            mapped_repr_id,
+            next_xform,
+            next_depth,
+            length_to_meters,
+            angle_to_radians,
+            config,
+            out,
+        );
+    }
+
+    let mut mesh = eval_local_item(reader, &rec, 0, length_to_meters, angle_to_radians, config)?;
+    if mesh.is_empty() {
+        return Ok(());
+    }
+    mesh.transform(xform);
+    append_chunk_with_normals(&mesh.verts, &mesh.tris, config, out)
+}
+
+pub(crate) fn eval_local_item<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    rec: &EntityRecord,
+    bool_depth: usize,
+    length_to_meters: f64,
+    angle_to_radians: f64,
+    config: &TessellationConfig,
+) -> Result<TriMesh, GeomError> {
+    match rec.type_name.as_str() {
         "IFCTRIANGULATEDFACESET" => {
-            tessellate_triangulated_face_set(reader, &rec, xform, length_to_meters, config, out)
+            tessellate_triangulated_face_set_mesh(reader, rec, length_to_meters, config)
+        }
+        "IFCPOLYGONALFACESET" => {
+            crate::brep::tessellate_polygonal_face_set(reader, rec, length_to_meters, config)
+        }
+        "IFCFACETEDBREP" | "IFCFACETEDBREPWITHVOIDS" => {
+            crate::brep::tessellate_faceted_brep(reader, rec, length_to_meters, config)
+        }
+        "IFCFACEBASEDSURFACEMODEL" | "IFCSHELLBASEDSURFACEMODEL" => {
+            crate::brep::tessellate_surface_model(reader, rec, length_to_meters, config)
         }
         "IFCEXTRUDEDAREASOLID" => {
-            tessellate_extruded_area_solid(reader, &rec, xform, length_to_meters, config, out)
+            tessellate_extruded_area_solid_mesh(reader, rec, length_to_meters, config)
         }
-        _ => Ok(()),
+        "IFCSWEPTDISKSOLID" | "IFCSWEPTDISKSOLIDPOLYGONAL" => {
+            crate::sweep::tessellate_swept_disk_solid(reader, rec, length_to_meters, config)
+        }
+        "IFCREVOLVEDAREASOLID" => crate::sweep::tessellate_revolved_area_solid(
+            reader,
+            rec,
+            length_to_meters,
+            angle_to_radians,
+            config,
+        ),
+        "IFCBOOLEANRESULT" | "IFCBOOLEANCLIPPINGRESULT" => {
+            crate::boolean::tessellate_boolean_result(
+                reader,
+                rec,
+                bool_depth,
+                length_to_meters,
+                angle_to_radians,
+                config,
+            )
+        }
+        _ => Ok(TriMesh::new()),
     }
 }
 
-fn tessellate_triangulated_face_set<R: Read + Seek>(
+fn tessellate_triangulated_face_set_mesh<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     rec: &EntityRecord,
-    xform: [f64; 16],
     length_to_meters: f64,
     config: &TessellationConfig,
-    out: &mut ElementGeomBuilder,
-) -> Result<(), GeomError> {
+) -> Result<TriMesh, GeomError> {
     let coords_id = req_entity_ref(rec, 0)?;
-    let coords_rec = reader.read_simple(rec.id, coords_id)?;
-    let coord_list = match coords_rec.type_name.as_str() {
-        "IFCCARTESIANPOINTLIST3D" | "IFCCARTESIANPOINTLIST2D" => req_list(&coords_rec, 0)?,
-        _ => {
-            return Err(invalid_geom(
-                coords_rec.id,
-                &coords_rec.type_name,
-                "expected IfcCartesianPointList3D or IfcCartesianPointList2D",
-            ));
-        }
-    };
-    let is_2d = coords_rec.type_name == "IFCCARTESIANPOINTLIST2D";
-
-    if coord_list.len() > config.max_vertices_per_mesh {
-        return Err(GeomError::LimitExceeded {
-            kind: "max_vertices_per_mesh",
-            actual: coord_list.len() as u64,
-            limit: config.max_vertices_per_mesh as u64,
-        });
-    }
+    let verts = read_point_list_3d_m(
+        reader,
+        rec.id,
+        coords_id,
+        length_to_meters,
+        config.max_vertices_per_mesh,
+    )?;
 
     let coord_index_list = req_list(rec, 3)?;
     if coord_index_list.len() > config.max_triangles_per_mesh {
@@ -777,37 +1058,9 @@ fn tessellate_triangulated_face_set<R: Read + Seek>(
         });
     }
 
-    let mut local_verts = Vec::with_capacity(coord_list.len());
-    for item in coord_list {
-        let StepValue::List(coords) = item else {
-            return Err(invalid_geom(
-                coords_rec.id,
-                &coords_rec.type_name,
-                "expected coordinate tuple inside CoordList",
-            ));
-        };
-        let expected_len = if is_2d { 2 } else { 3 };
-        if coords.len() != expected_len {
-            return Err(invalid_geom(
-                coords_rec.id,
-                &coords_rec.type_name,
-                "unexpected coordinate tuple length in CoordList",
-            ));
-        }
-        let x = value_as_real(&coords[0], coords_rec.id, &coords_rec.type_name)? * length_to_meters;
-        let y = value_as_real(&coords[1], coords_rec.id, &coords_rec.type_name)? * length_to_meters;
-        let z = if is_2d {
-            0.0
-        } else {
-            value_as_real(&coords[2], coords_rec.id, &coords_rec.type_name)? * length_to_meters
-        };
-        local_verts.push(transform_point3(xform, [x, y, z]));
-    }
+    let pn_map = parse_pn_index_at(rec, 4, verts.len())?;
 
-    let pn_map = parse_pn_index(rec, local_verts.len())?;
-    let flipped = det3_mat4(xform) < 0.0;
-
-    let mut local_tris = Vec::with_capacity(coord_index_list.len());
+    let mut tris = Vec::with_capacity(coord_index_list.len());
     for item in coord_index_list {
         let StepValue::List(tri) = item else {
             return Err(invalid_geom(
@@ -826,103 +1079,23 @@ fn tessellate_triangulated_face_set<R: Read + Seek>(
         let mut idx = [0_u32; 3];
         for (k, val) in tri.iter().enumerate() {
             let raw = value_as_i64(val, rec.id, &rec.type_name)?;
-            idx[k] = resolve_face_index(rec.id, raw, local_verts.len(), pn_map.as_deref())?;
+            idx[k] = resolve_face_index(rec.id, raw, verts.len(), pn_map.as_deref())?;
         }
-        if flipped {
-            idx.swap(1, 2);
-        }
-        local_tris.push(idx);
+        tris.push(idx);
     }
 
-    if local_tris.is_empty() {
-        return Ok(());
+    if tris.is_empty() {
+        return Ok(TriMesh::new());
     }
-
-    append_chunk_with_normals(&local_verts, &local_tris, config, out)
+    Ok(TriMesh { verts, tris })
 }
 
-fn parse_pn_index(rec: &EntityRecord, num_coords: usize) -> Result<Option<Vec<usize>>, GeomError> {
-    let Some(val) = rec.args.get(4) else {
-        return Ok(None);
-    };
-    if matches!(val, StepValue::Null) {
-        return Ok(None);
-    }
-    let StepValue::List(items) = val else {
-        return Err(invalid_geom(
-            rec.id,
-            &rec.type_name,
-            "PnIndex must be a list of 1-based positive integers",
-        ));
-    };
-    let mut map = Vec::with_capacity(items.len());
-    for item in items {
-        let raw = value_as_i64(item, rec.id, &rec.type_name)?;
-        if raw < 1 || (raw as usize) > num_coords {
-            return Err(GeomError::IndexOutOfBounds {
-                entity_id: rec.id,
-                index: raw,
-                len: num_coords,
-            });
-        }
-        map.push((raw - 1) as usize);
-    }
-    Ok(Some(map))
-}
-
-fn resolve_face_index(
-    entity_id: u64,
-    raw_1based: i64,
-    num_coords: usize,
-    pn_map: Option<&[usize]>,
-) -> Result<u32, GeomError> {
-    if let Some(map) = pn_map {
-        if raw_1based < 1 || (raw_1based as usize) > map.len() {
-            return Err(GeomError::IndexOutOfBounds {
-                entity_id,
-                index: raw_1based,
-                len: map.len(),
-            });
-        }
-        let resolved = map[(raw_1based - 1) as usize];
-        return u32::try_from(resolved).map_err(|_| GeomError::IndexOutOfBounds {
-            entity_id,
-            index: resolved as i64,
-            len: num_coords,
-        });
-    }
-
-    if raw_1based < 1 || (raw_1based as usize) > num_coords {
-        return Err(GeomError::IndexOutOfBounds {
-            entity_id,
-            index: raw_1based,
-            len: num_coords,
-        });
-    }
-    u32::try_from(raw_1based - 1).map_err(|_| GeomError::IndexOutOfBounds {
-        entity_id,
-        index: raw_1based,
-        len: num_coords,
-    })
-}
-
-enum ExtrusionProfile {
-    Triangulated {
-        pts: Vec<[f64; 2]>,
-        cap_tris: Vec<[usize; 3]>,
-        smooth_side_walls: bool,
-    },
-    Unsupported,
-}
-
-fn tessellate_extruded_area_solid<R: Read + Seek>(
+fn tessellate_extruded_area_solid_mesh<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     rec: &EntityRecord,
-    xform: [f64; 16],
     length_to_meters: f64,
     config: &TessellationConfig,
-    out: &mut ElementGeomBuilder,
-) -> Result<(), GeomError> {
+) -> Result<TriMesh, GeomError> {
     let profile_id = req_entity_ref(rec, 0)?;
     let pos_id = opt_entity_ref(rec, 1)?;
     let dir_id = req_entity_ref(rec, 2)?;
@@ -945,26 +1118,27 @@ fn tessellate_extruded_area_solid<R: Read + Seek>(
         ));
     }
 
-    let profile = read_extrusion_profile(
-        reader,
-        rec.id,
-        profile_id,
-        length_to_meters,
-        config.circle_segments,
-    )?;
-    let ExtrusionProfile::Triangulated {
-        pts,
+    let profile = read_swept_profile_2d(reader, rec.id, profile_id, length_to_meters, config)?;
+    let SweptProfile2D::Triangulated {
+        outer,
+        holes,
+        cap_verts,
         cap_tris,
         smooth_side_walls,
     } = profile
     else {
-        return Ok(());
+        return Ok(TriMesh::new());
     };
 
-    let n = pts.len();
-    let side_verts = if smooth_side_walls { 2 * n } else { 4 * n };
-    let total_verts = 2 * n + side_verts;
-    let total_tris = 2 * cap_tris.len() + 2 * n;
+    let n_cap = cap_verts.len();
+    let total_boundary: usize = outer.len() + holes.iter().map(Vec::len).sum::<usize>();
+    let side_verts = if smooth_side_walls {
+        2 * total_boundary
+    } else {
+        4 * total_boundary
+    };
+    let total_verts = 2 * n_cap + side_verts;
+    let total_tris = 2 * cap_tris.len() + 2 * total_boundary;
 
     if total_verts > config.max_vertices_per_mesh {
         return Err(GeomError::LimitExceeded {
@@ -985,24 +1159,19 @@ fn tessellate_extruded_area_solid<R: Read + Seek>(
         Some(id) => read_axis2_placement_3d(reader, rec.id, id, length_to_meters)?,
         None => IDENTITY_MAT4,
     };
-    let total_xform = mul_mat4(xform, solid_pos);
-    let flip = (dir[2] < 0.0) ^ (det3_mat4(total_xform) < 0.0);
+    let flip = dir[2] < 0.0;
 
     let depth_m = depth_raw * length_to_meters;
     let ext = [dir[0] * depth_m, dir[1] * depth_m, dir[2] * depth_m];
 
-    let mut local_verts = Vec::with_capacity(total_verts);
-    let mut local_tris = Vec::with_capacity(total_tris);
+    let mut verts = Vec::with_capacity(total_verts);
+    let mut tris = Vec::with_capacity(total_tris);
 
-    // Bottom cap vertices [0..n] and top cap vertices [n..2*n].
-    for &[x, y] in &pts {
-        local_verts.push(transform_point3(total_xform, [x, y, 0.0]));
+    for &[x, y] in &cap_verts {
+        verts.push([x, y, 0.0]);
     }
-    for &[x, y] in &pts {
-        local_verts.push(transform_point3(
-            total_xform,
-            [x + ext[0], y + ext[1], ext[2]],
-        ));
+    for &[x, y] in &cap_verts {
+        verts.push([x + ext[0], y + ext[1], ext[2]]);
     }
 
     for &[a, b, c] in &cap_tris {
@@ -1010,55 +1179,57 @@ fn tessellate_extruded_area_solid<R: Read + Seek>(
         let b = b as u32;
         let c = c as u32;
         if flip {
-            local_tris.push([a, b, c]);
-            local_tris.push([n as u32 + a, n as u32 + c, n as u32 + b]);
+            tris.push([a, b, c]);
+            tris.push([n_cap as u32 + a, n_cap as u32 + c, n_cap as u32 + b]);
         } else {
-            local_tris.push([a, c, b]);
-            local_tris.push([n as u32 + a, n as u32 + b, n as u32 + c]);
+            tris.push([a, c, b]);
+            tris.push([n_cap as u32 + a, n_cap as u32 + b, n_cap as u32 + c]);
         }
     }
 
-    if smooth_side_walls {
-        let side_bot = (2 * n) as u32;
-        let side_top = (3 * n) as u32;
-        for &[x, y] in &pts {
-            local_verts.push(transform_point3(total_xform, [x, y, 0.0]));
-        }
-        for &[x, y] in &pts {
-            local_verts.push(transform_point3(
-                total_xform,
-                [x + ext[0], y + ext[1], ext[2]],
-            ));
-        }
-        for i in 0..n {
-            let j = (i + 1) % n;
-            let bi = side_bot + i as u32;
-            let bj = side_bot + j as u32;
-            let ti = side_top + i as u32;
-            let tj = side_top + j as u32;
-            push_side_quad(&mut local_tris, bi, bj, tj, ti, flip);
-        }
-    } else {
-        for i in 0..n {
-            let j = (i + 1) % n;
-            let [xi, yi] = pts[i];
-            let [xj, yj] = pts[j];
-            let base = local_verts.len() as u32;
-            local_verts.push(transform_point3(total_xform, [xi, yi, 0.0]));
-            local_verts.push(transform_point3(total_xform, [xj, yj, 0.0]));
-            local_verts.push(transform_point3(
-                total_xform,
-                [xj + ext[0], yj + ext[1], ext[2]],
-            ));
-            local_verts.push(transform_point3(
-                total_xform,
-                [xi + ext[0], yi + ext[1], ext[2]],
-            ));
-            push_side_quad(&mut local_tris, base, base + 1, base + 2, base + 3, flip);
+    let mut rings: Vec<&[[f64; 2]]> = Vec::with_capacity(1 + holes.len());
+    rings.push(&outer);
+    for h in &holes {
+        rings.push(h);
+    }
+
+    for ring in rings {
+        let n = ring.len();
+        if smooth_side_walls {
+            let side_bot = verts.len() as u32;
+            for &[x, y] in ring {
+                verts.push([x, y, 0.0]);
+            }
+            let side_top = verts.len() as u32;
+            for &[x, y] in ring {
+                verts.push([x + ext[0], y + ext[1], ext[2]]);
+            }
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let bi = side_bot + i as u32;
+                let bj = side_bot + j as u32;
+                let ti = side_top + i as u32;
+                let tj = side_top + j as u32;
+                push_side_quad(&mut tris, bi, bj, tj, ti, flip);
+            }
+        } else {
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let [xi, yi] = ring[i];
+                let [xj, yj] = ring[j];
+                let base = verts.len() as u32;
+                verts.push([xi, yi, 0.0]);
+                verts.push([xj, yj, 0.0]);
+                verts.push([xj + ext[0], yj + ext[1], ext[2]]);
+                verts.push([xi + ext[0], yi + ext[1], ext[2]]);
+                push_side_quad(&mut tris, base, base + 1, base + 2, base + 3, flip);
+            }
         }
     }
 
-    append_chunk_with_normals(&local_verts, &local_tris, config, out)
+    let mut mesh = TriMesh { verts, tris };
+    mesh.transform(solid_pos);
+    Ok(mesh)
 }
 
 #[inline]
@@ -1069,211 +1240,6 @@ fn push_side_quad(tris: &mut Vec<[u32; 3]>, bi: u32, bj: u32, tj: u32, ti: u32, 
     } else {
         tris.push([bi, bj, tj]);
         tris.push([bi, tj, ti]);
-    }
-}
-
-fn read_extrusion_profile<R: Read + Seek>(
-    reader: &mut EntityReader<'_, R>,
-    source_id: u64,
-    profile_id: u64,
-    length_to_meters: f64,
-    circle_segments: usize,
-) -> Result<ExtrusionProfile, GeomError> {
-    let rec = reader.read_simple(source_id, profile_id)?;
-    match rec.type_name.as_str() {
-        "IFCRECTANGLEPROFILEDEF" => {
-            let pos2_id = opt_entity_ref(&rec, 2)?;
-            let x_dim = req_real(&rec, 3)?;
-            let y_dim = req_real(&rec, 4)?;
-            if !x_dim.is_finite() || x_dim <= 0.0 || !y_dim.is_finite() || y_dim <= 0.0 {
-                return Err(invalid_geom(
-                    rec.id,
-                    &rec.type_name,
-                    "IfcRectangleProfileDef dimensions must be finite and positive",
-                ));
-            }
-            let hx = 0.5 * x_dim * length_to_meters;
-            let hy = 0.5 * y_dim * length_to_meters;
-            let mut pts = vec![[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
-            if let Some(pid) = pos2_id {
-                let (origin, ux) = read_axis2_placement_2d(reader, rec.id, pid, length_to_meters)?;
-                apply_2d_placement(&mut pts, origin, ux);
-            }
-            let cap_tris = vec![[0, 1, 2], [0, 2, 3]];
-            Ok(ExtrusionProfile::Triangulated {
-                pts,
-                cap_tris,
-                smooth_side_walls: false,
-            })
-        }
-        "IFCCIRCLEPROFILEDEF" => {
-            let pos2_id = opt_entity_ref(&rec, 2)?;
-            let radius = req_real(&rec, 3)?;
-            if !radius.is_finite() || radius <= 0.0 {
-                return Err(invalid_geom(
-                    rec.id,
-                    &rec.type_name,
-                    "IfcCircleProfileDef Radius must be finite and positive",
-                ));
-            }
-            let r_m = radius * length_to_meters;
-            let mut pts = Vec::with_capacity(circle_segments);
-            let step = std::f64::consts::TAU / (circle_segments as f64);
-            for i in 0..circle_segments {
-                let angle = step * (i as f64);
-                pts.push([r_m * angle.cos(), r_m * angle.sin()]);
-            }
-            if let Some(pid) = pos2_id {
-                let (origin, ux) = read_axis2_placement_2d(reader, rec.id, pid, length_to_meters)?;
-                apply_2d_placement(&mut pts, origin, ux);
-            }
-            let mut cap_tris = Vec::with_capacity(circle_segments.saturating_sub(2));
-            for i in 1..(circle_segments - 1) {
-                cap_tris.push([0, i, i + 1]);
-            }
-            Ok(ExtrusionProfile::Triangulated {
-                pts,
-                cap_tris,
-                smooth_side_walls: true,
-            })
-        }
-        "IFCARBITRARYCLOSEDPROFILEDEF" => {
-            let curve_id = req_entity_ref(&rec, 2)?;
-            let raw_pts = read_closed_profile_curve(reader, rec.id, curve_id, length_to_meters)?;
-            let (pts, cap_tris) =
-                normalize_and_triangulate_polygon(&raw_pts, rec.id, &rec.type_name)?;
-            Ok(ExtrusionProfile::Triangulated {
-                pts,
-                cap_tris,
-                smooth_side_walls: false,
-            })
-        }
-        _ => Ok(ExtrusionProfile::Unsupported),
-    }
-}
-
-fn apply_2d_placement(pts: &mut [[f64; 2]], origin: [f64; 2], ux: [f64; 2]) {
-    let uy = [-ux[1], ux[0]];
-    for p in pts {
-        let lx = p[0];
-        let ly = p[1];
-        p[0] = origin[0] + ux[0] * lx + uy[0] * ly;
-        p[1] = origin[1] + ux[1] * lx + uy[1] * ly;
-    }
-}
-
-fn read_closed_profile_curve<R: Read + Seek>(
-    reader: &mut EntityReader<'_, R>,
-    source_id: u64,
-    curve_id: u64,
-    length_to_meters: f64,
-) -> Result<Vec<[f64; 2]>, GeomError> {
-    let rec = reader.read_simple(source_id, curve_id)?;
-    match rec.type_name.as_str() {
-        "IFCPOLYLINE" => {
-            let pt_ids = req_entity_ref_list(&rec, 0)?;
-            let mut pts = Vec::with_capacity(pt_ids.len());
-            for pt_id in pt_ids {
-                let p = read_cartesian_point_2d(reader, rec.id, pt_id)?;
-                pts.push([p[0] * length_to_meters, p[1] * length_to_meters]);
-            }
-            Ok(pts)
-        }
-        "IFCINDEXEDPOLYCURVE" => {
-            let pts_id = req_entity_ref(&rec, 0)?;
-            let pts_rec = reader.read_simple(rec.id, pts_id)?;
-            let is_2d = match pts_rec.type_name.as_str() {
-                "IFCCARTESIANPOINTLIST2D" => true,
-                "IFCCARTESIANPOINTLIST3D" => false,
-                _ => {
-                    return Err(invalid_geom(
-                        pts_rec.id,
-                        &pts_rec.type_name,
-                        "expected IfcCartesianPointList2D or IfcCartesianPointList3D",
-                    ));
-                }
-            };
-            let coord_list = req_list(&pts_rec, 0)?;
-            let mut base_pts = Vec::with_capacity(coord_list.len());
-            for item in coord_list {
-                let StepValue::List(coords) = item else {
-                    return Err(invalid_geom(
-                        pts_rec.id,
-                        &pts_rec.type_name,
-                        "expected coordinate tuple inside CoordList",
-                    ));
-                };
-                let expected = if is_2d { 2 } else { 3 };
-                if coords.len() != expected {
-                    return Err(invalid_geom(
-                        pts_rec.id,
-                        &pts_rec.type_name,
-                        "unexpected coordinate tuple length in CoordList",
-                    ));
-                }
-                let x =
-                    value_as_real(&coords[0], pts_rec.id, &pts_rec.type_name)? * length_to_meters;
-                let y =
-                    value_as_real(&coords[1], pts_rec.id, &pts_rec.type_name)? * length_to_meters;
-                base_pts.push([x, y]);
-            }
-
-            let Some(segs_val) = rec.args.get(1) else {
-                return Ok(base_pts);
-            };
-            if matches!(segs_val, StepValue::Null) {
-                return Ok(base_pts);
-            }
-            let StepValue::List(segs) = segs_val else {
-                return Err(invalid_geom(
-                    rec.id,
-                    &rec.type_name,
-                    "IfcIndexedPolyCurve Segments must be a list",
-                ));
-            };
-
-            let mut out = Vec::new();
-            for seg in segs {
-                let StepValue::Typed { type_name, value } = seg else {
-                    return Err(invalid_geom(
-                        rec.id,
-                        &rec.type_name,
-                        "expected typed segment index in IfcIndexedPolyCurve",
-                    ));
-                };
-                if type_name != "IFCLINEINDEX" {
-                    return Err(invalid_geom(
-                        rec.id,
-                        &rec.type_name,
-                        "only IfcLineIndex segments are supported in IfcIndexedPolyCurve",
-                    ));
-                }
-                let StepValue::List(idx_list) = &**value else {
-                    return Err(invalid_geom(
-                        rec.id,
-                        &rec.type_name,
-                        "IfcLineIndex must wrap an integer list",
-                    ));
-                };
-                for idx_val in idx_list {
-                    let raw = value_as_i64(idx_val, rec.id, &rec.type_name)?;
-                    if raw < 1 || (raw as usize) > base_pts.len() {
-                        return Err(GeomError::IndexOutOfBounds {
-                            entity_id: rec.id,
-                            index: raw,
-                            len: base_pts.len(),
-                        });
-                    }
-                    out.push(base_pts[(raw - 1) as usize]);
-                }
-            }
-            Ok(out)
-        }
-        _ => Err(invalid_geom(
-            rec.id,
-            &rec.type_name,
-            "OuterCurve must be IfcPolyline or IfcIndexedPolyCurve",
-        )),
     }
 }
 
@@ -1629,6 +1595,120 @@ mod tests {
         let empty_mats = Tensor::<CpuRuntime>::empty(&[0, 4, 4], DType::F32, &device)?;
         let empty_out = empty.apply_world_transforms(&client, &empty_mats)?;
         assert!(empty_out.is_empty());
+        assert_eq!(empty_out.origin_shift_m, [0.0; 3]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn geodetic_origin_shift_gdm2000_preserves_submillimeter_f32_precision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        let limits = ScanLimits::default();
+
+        // Malaysian GDM2000 coordinates (X = 400,000 m, Y = 4,500,000 m) with 0.25 mm details.
+        let shift = [400_000.0, 4_500_000.0, 0.0];
+        let step = wrap_step(concat!(
+            "#10 = IFCGEOMETRICREPRESENTATIONCONTEXT($, 'Model', 3, 1.0E-5, $, $);\n",
+            "#20 = IFCCARTESIANPOINTLIST3D((\n",
+            "  (400000.00025, 4500000.00025, 1.00025),\n",
+            "  (400000.00125, 4500000.00025, 1.00025),\n",
+            "  (400000.00125, 4500000.00125, 1.00025),\n",
+            "  (400000.00025, 4500000.00125, 1.00025)\n",
+            "));\n",
+            "#21 = IFCINDEXEDPOLYGONALFACE((1, 2, 3, 4));\n",
+            "#22 = IFCPOLYGONALFACESET(#20, .F., (#21), $);\n",
+            "#23 = IFCSHAPEREPRESENTATION(#10, 'Body', 'Tessellation', (#22));\n",
+            "#24 = IFCPRODUCTDEFINITIONSHAPE($, $, (#23));\n",
+            "#25 = IFCSLAB('0000000000000000000025', $, 'GeoSlab', $, $, $, #24, $);\n",
+        ));
+
+        let idx = index_bytes(&step, &limits)?;
+        let inv = build_inverse_graph(&step, &idx, &limits)?;
+        let pl = build_placement_table_bytes(&step, &idx, &limits)?;
+
+        // Without origin shift, 4,500,000.00125 - 4,500,000.00025 collapses completely in f32!
+        let unshifted = tessellate_products_bytes(
+            &step,
+            &idx,
+            &inv,
+            &pl,
+            &TessellationConfig::default(),
+            &limits,
+        )?;
+        assert_eq!(unshifted.positions_f32[1], unshifted.positions_f32[7]);
+
+        // With f64 origin_shift_m in TessellationConfig, f32 output preserves 0.25 mm features!
+        let cfg_shifted = TessellationConfig {
+            origin_shift_m: shift,
+            ..TessellationConfig::default()
+        };
+        let shifted = tessellate_products_bytes(&step, &idx, &inv, &pl, &cfg_shifted, &limits)?;
+        assert!((shifted.positions_f32[0] - 0.00025).abs() < 1e-6);
+        assert!((shifted.positions_f32[1] - 0.00025).abs() < 1e-6);
+        assert!((shifted.positions_f32[2] - 1.00025).abs() < 1e-6);
+        assert!((shifted.positions_f32[3] - 0.00125).abs() < 1e-6);
+        assert!((shifted.positions_f32[7] - 0.00125).abs() < 1e-6);
+        assert!((shifted.aabbs_f32[0] - 0.00025).abs() < 1e-6);
+        assert!((shifted.aabbs_f32[4] - 0.00125).abs() < 1e-6);
+
+        let mb_tagged = shifted.upload_shifted::<CpuRuntime>(&device, shift)?;
+        assert_eq!(mb_tagged.origin_shift_m, shift);
+
+        // Also test F64 MeshBuffer -> narrow_to_f32_shifted on device!
+        let pos64 = Tensor::<CpuRuntime>::from_slice(
+            &[
+                400_000.000_25_f64,
+                4_500_000.000_25,
+                1.000_25,
+                400_000.001_25,
+                4_500_000.000_25,
+                1.000_25,
+                400_000.000_25,
+                4_500_000.001_25,
+                1.000_25,
+            ],
+            &[3, 3],
+            &device,
+        )?;
+        let nrm64 = Tensor::<CpuRuntime>::from_slice(
+            &[0.0_f64, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            &[3, 3],
+            &device,
+        )?;
+        let idx_t = Tensor::<CpuRuntime>::from_slice(&[0_i32, 1, 2], &[1, 3], &device)?;
+        let v_elem = Tensor::<CpuRuntime>::from_slice(&[0_i32, 0, 0], &[3], &device)?;
+        let aabbs64 = Tensor::<CpuRuntime>::from_slice(
+            &[
+                400_000.000_25_f64,
+                4_500_000.000_25,
+                1.000_25,
+                400_000.001_25,
+                4_500_000.001_25,
+                1.000_25,
+            ],
+            &[1, 6],
+            &device,
+        )?;
+        let mb64 = MeshBuffer {
+            positions: pos64,
+            normals: nrm64,
+            indices: idx_t,
+            aabbs: aabbs64,
+            element_ids: vec![25],
+            vertex_element: v_elem,
+            placement_slots: vec![ifcr_schema::NO_PARENT],
+            origin_shift_m: [0.0; 3],
+        };
+        let mb32 = mb64.narrow_to_f32_shifted(&client, shift)?;
+        assert_eq!(mb32.positions.dtype(), DType::F32);
+        assert_eq!(mb32.origin_shift_m, shift);
+        let p32: Vec<f32> = mb32.positions.try_to_vec()?;
+        assert!((p32[0] - 0.00025).abs() < 1e-6);
+        assert!((p32[1] - 0.00025).abs() < 1e-6);
+        assert!((p32[3] - 0.00125).abs() < 1e-6);
+        assert!((p32[7] - 0.00125).abs() < 1e-6);
 
         Ok(())
     }

@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod error;
+pub mod zip;
 
 pub use cache::{
     AecrCacheReader, AecrCacheWriter, CacheBuildReport, CachedElementIndex, CachedElementPayload,
@@ -13,3 +14,8 @@ pub use ifcr_geom as geom;
 pub use ifcr_ids as ids;
 pub use ifcr_schema as schema;
 pub use ifcr_step as step;
+pub use zip::{
+    ZipArchiveReader, ZipArchiveWriter, ZipCompression, ZipEntryInfo, ZipLimits, crc32_ieee,
+    read_ifczip_bytes, read_zip_bytes, read_zip_reader, stream_ifczip_to, write_ifczip_bytes,
+    write_ifczip_writer, write_zip_bytes, write_zip_writer,
+};

@@ -19,6 +19,7 @@ use ifcr_step::{
 use rayon::prelude::*;
 
 use crate::error::IfcError;
+use crate::zip::crc32_ieee;
 
 /// Eight-byte magic header identifying a streaming `.aecr-cache` archive.
 pub const STREAMING_CACHE_MAGIC: [u8; 8] = *b"AECRCACH";
@@ -1027,37 +1028,6 @@ fn transform_aabb(local_min: [f64; 3], local_max: [f64; 3], m: &[f64; 16]) -> ([
     )
 }
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0_u32; 256];
-    let mut i = 0_usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-}
-
-static CRC32_TABLE: [u32; 256] = build_crc32_table();
-
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in bytes {
-        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    !crc
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1067,9 +1037,9 @@ mod tests {
 
     use super::{
         AecrCacheReader, AecrCacheWriter, CachedPropertyValue, HEADER_SIZE, STREAMING_CACHE_MAGIC,
-        crc32_ieee,
     };
     use crate::error::IfcError;
+    use crate::zip::crc32_ieee;
 
     fn temp_cache_path(label: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();

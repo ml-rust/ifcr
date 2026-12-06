@@ -160,6 +160,46 @@ pub(crate) fn opt_string(rec: &EntityRecord, idx: usize) -> Result<Option<&str>,
     }
 }
 
+pub(crate) fn req_bool(rec: &EntityRecord, idx: usize) -> Result<bool, GeomError> {
+    match attr(rec, idx)? {
+        StepValue::Enum(s) if s == "T" => Ok(true),
+        StepValue::Enum(s) if s == "F" => Ok(false),
+        _ => Err(invalid_geom(
+            rec.id,
+            &rec.type_name,
+            "expected boolean enum (.T. or .F.)",
+        )),
+    }
+}
+
+pub(crate) fn opt_bool(rec: &EntityRecord, idx: usize) -> Result<Option<bool>, GeomError> {
+    let Some(val) = rec.args.get(idx) else {
+        return Ok(None);
+    };
+    match val {
+        StepValue::Null => Ok(None),
+        StepValue::Enum(s) if s == "T" => Ok(Some(true)),
+        StepValue::Enum(s) if s == "F" => Ok(Some(false)),
+        StepValue::Enum(s) if s == "U" => Ok(None),
+        _ => Err(invalid_geom(
+            rec.id,
+            &rec.type_name,
+            "expected optional boolean enum (.T., .F., or $)",
+        )),
+    }
+}
+
+pub(crate) fn req_enum(rec: &EntityRecord, idx: usize) -> Result<&str, GeomError> {
+    match attr(rec, idx)? {
+        StepValue::Enum(s) => Ok(s.as_str()),
+        _ => Err(invalid_geom(
+            rec.id,
+            &rec.type_name,
+            "expected enumeration attribute",
+        )),
+    }
+}
+
 pub(crate) fn req_entity_ref(rec: &EntityRecord, idx: usize) -> Result<u64, GeomError> {
     match attr(rec, idx)? {
         StepValue::EntityRef(id) => Ok(*id),
@@ -750,4 +790,214 @@ pub(crate) fn det3_mat4(m: [f64; 16]) -> f64 {
     let c1 = [m[4], m[5], m[6]];
     let c2 = [m[8], m[9], m[10]];
     dot3(c0, cross3(c1, c2))
+}
+
+#[inline]
+pub(crate) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+pub(crate) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+pub(crate) fn scale3(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+#[inline]
+pub(crate) fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = sub3(a, b);
+    dot3(d, d).sqrt()
+}
+
+#[inline]
+pub(crate) fn orthonormal_basis_from_normal(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let ref_vec = if n[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = normalize3(cross3(ref_vec, n)).unwrap_or([1.0, 0.0, 0.0]);
+    let v = normalize3(cross3(n, u)).unwrap_or([0.0, 1.0, 0.0]);
+    (u, v)
+}
+
+#[inline]
+pub(crate) fn rodrigues_rotate(v: [f64; 3], unit_axis: [f64; 3], angle: f64) -> [f64; 3] {
+    let (s, c) = angle.sin_cos();
+    let k_cross_v = cross3(unit_axis, v);
+    let k_dot_v = dot3(unit_axis, v);
+    [
+        v[0] * c + k_cross_v[0] * s + unit_axis[0] * k_dot_v * (1.0 - c),
+        v[1] * c + k_cross_v[1] * s + unit_axis[1] * k_dot_v * (1.0 - c),
+        v[2] * c + k_cross_v[2] * s + unit_axis[2] * k_dot_v * (1.0 - c),
+    ]
+}
+
+pub(crate) fn read_axis1_placement<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    source_id: u64,
+    axis1_id: u64,
+    length_to_meters: f64,
+) -> Result<([f64; 3], [f64; 3]), GeomError> {
+    let rec = reader.read_simple(source_id, axis1_id)?;
+    if rec.type_name != "IFCAXIS1PLACEMENT" {
+        return Err(invalid_geom(
+            rec.id,
+            &rec.type_name,
+            "expected IfcAxis1Placement",
+        ));
+    }
+    let loc_id = req_entity_ref(&rec, 0)?;
+    let axis_dir_id = opt_entity_ref(&rec, 1)?;
+    let raw_loc = read_cartesian_point(reader, rec.id, loc_id)?;
+    let origin_m = scale3(raw_loc, length_to_meters);
+    let dir = match axis_dir_id {
+        Some(id) => read_direction(reader, rec.id, id)?,
+        None => [0.0, 0.0, 1.0],
+    };
+    Ok((origin_m, dir))
+}
+
+pub(crate) fn read_plane<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    source_id: u64,
+    plane_id: u64,
+    length_to_meters: f64,
+) -> Result<([f64; 3], [f64; 3]), GeomError> {
+    let rec = reader.read_simple(source_id, plane_id)?;
+    if rec.type_name != "IFCPLANE" {
+        return Err(invalid_geom(rec.id, &rec.type_name, "expected IfcPlane"));
+    }
+    let pos_id = req_entity_ref(&rec, 0)?;
+    let mat = read_axis2_placement_3d(reader, rec.id, pos_id, length_to_meters)?;
+    Ok(([mat[12], mat[13], mat[14]], [mat[8], mat[9], mat[10]]))
+}
+
+pub(crate) fn read_point_list_3d_m<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    source_id: u64,
+    pts_id: u64,
+    length_to_meters: f64,
+    max_points: usize,
+) -> Result<Vec<[f64; 3]>, GeomError> {
+    let coords_rec = reader.read_simple(source_id, pts_id)?;
+    let coord_list = match coords_rec.type_name.as_str() {
+        "IFCCARTESIANPOINTLIST3D" | "IFCCARTESIANPOINTLIST2D" => req_list(&coords_rec, 0)?,
+        _ => {
+            return Err(invalid_geom(
+                coords_rec.id,
+                &coords_rec.type_name,
+                "expected IfcCartesianPointList3D or IfcCartesianPointList2D",
+            ));
+        }
+    };
+    let is_2d = coords_rec.type_name == "IFCCARTESIANPOINTLIST2D";
+    if coord_list.len() > max_points {
+        return Err(GeomError::LimitExceeded {
+            kind: "max_vertices_per_mesh",
+            actual: coord_list.len() as u64,
+            limit: max_points as u64,
+        });
+    }
+
+    let mut pts = Vec::with_capacity(coord_list.len());
+    for item in coord_list {
+        let StepValue::List(coords) = item else {
+            return Err(invalid_geom(
+                coords_rec.id,
+                &coords_rec.type_name,
+                "expected coordinate tuple inside CoordList",
+            ));
+        };
+        let expected_len = if is_2d { 2 } else { 3 };
+        if coords.len() != expected_len {
+            return Err(invalid_geom(
+                coords_rec.id,
+                &coords_rec.type_name,
+                "unexpected coordinate tuple length in CoordList",
+            ));
+        }
+        let x = value_as_real(&coords[0], coords_rec.id, &coords_rec.type_name)? * length_to_meters;
+        let y = value_as_real(&coords[1], coords_rec.id, &coords_rec.type_name)? * length_to_meters;
+        let z = if is_2d {
+            0.0
+        } else {
+            value_as_real(&coords[2], coords_rec.id, &coords_rec.type_name)? * length_to_meters
+        };
+        pts.push([x, y, z]);
+    }
+    Ok(pts)
+}
+
+pub(crate) fn parse_pn_index_at(
+    rec: &EntityRecord,
+    attr_idx: usize,
+    num_coords: usize,
+) -> Result<Option<Vec<usize>>, GeomError> {
+    let Some(val) = rec.args.get(attr_idx) else {
+        return Ok(None);
+    };
+    if matches!(val, StepValue::Null) {
+        return Ok(None);
+    }
+    let StepValue::List(items) = val else {
+        return Err(invalid_geom(
+            rec.id,
+            &rec.type_name,
+            "PnIndex must be a list of 1-based positive integers",
+        ));
+    };
+    let mut map = Vec::with_capacity(items.len());
+    for item in items {
+        let raw = value_as_i64(item, rec.id, &rec.type_name)?;
+        if raw < 1 || (raw as usize) > num_coords {
+            return Err(GeomError::IndexOutOfBounds {
+                entity_id: rec.id,
+                index: raw,
+                len: num_coords,
+            });
+        }
+        map.push((raw - 1) as usize);
+    }
+    Ok(Some(map))
+}
+
+pub(crate) fn resolve_face_index(
+    entity_id: u64,
+    raw_1based: i64,
+    num_coords: usize,
+    pn_map: Option<&[usize]>,
+) -> Result<u32, GeomError> {
+    if let Some(map) = pn_map {
+        if raw_1based < 1 || (raw_1based as usize) > map.len() {
+            return Err(GeomError::IndexOutOfBounds {
+                entity_id,
+                index: raw_1based,
+                len: map.len(),
+            });
+        }
+        let resolved = map[(raw_1based - 1) as usize];
+        return u32::try_from(resolved).map_err(|_| GeomError::IndexOutOfBounds {
+            entity_id,
+            index: resolved as i64,
+            len: num_coords,
+        });
+    }
+
+    if raw_1based < 1 || (raw_1based as usize) > num_coords {
+        return Err(GeomError::IndexOutOfBounds {
+            entity_id,
+            index: raw_1based,
+            len: num_coords,
+        });
+    }
+    u32::try_from(raw_1based - 1).map_err(|_| GeomError::IndexOutOfBounds {
+        entity_id,
+        index: raw_1based,
+        len: num_coords,
+    })
 }
