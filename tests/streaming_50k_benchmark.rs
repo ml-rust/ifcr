@@ -1,10 +1,11 @@
-//! 50,000-element IFC4.3 ADD2 streaming `.aecr-cache` benchmark and corruption test suite.
+//! 50,000-element IFC4.3 ADD2 streaming `.aecr-cache` functional integrity and corruption test suite.
+
+#![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::time::Instant;
 
 use ifcr::schema::IfcGuid;
 use ifcr::{AecrCacheReader, AecrCacheWriter, CachedPropertyValue, IfcError};
@@ -241,25 +242,19 @@ fn temp_path(suffix: &str) -> PathBuf {
 }
 
 #[test]
-fn streaming_50k_ifc4x3_cache_benchmark_and_integrity() -> Result<(), Box<dyn std::error::Error>> {
-    let t_synth = Instant::now();
+fn streaming_50k_ifc4x3_cache_integrity() -> Result<(), Box<dyn std::error::Error>> {
     let (step_bytes, expected) = synthesize_50k_ifc4x3_step()?;
-    let synth_elapsed = t_synth.elapsed();
     assert_eq!(expected.len(), ELEMENT_COUNT);
 
     let cache_path = temp_path("main");
-    let t_build = Instant::now();
     let report = AecrCacheWriter::write_from_step_bytes(&step_bytes, &cache_path)?;
-    let build_elapsed = t_build.elapsed();
 
     assert_eq!(report.element_count, ELEMENT_COUNT);
     assert!(report.total_bytes > report.index_bytes);
     assert!(report.payload_bytes > 0);
 
-    // Reopen from disk: fast preview open must read ONLY header + index table in < 1 s.
-    let t_open = Instant::now();
+    // Reopen from disk: fast preview open reads only header + index table.
     let mut reader = AecrCacheReader::open(&cache_path)?;
-    let open_elapsed = t_open.elapsed();
 
     assert_eq!(reader.len(), ELEMENT_COUNT);
 
@@ -279,7 +274,6 @@ fn streaming_50k_ifc4x3_cache_benchmark_and_integrity() -> Result<(), Box<dyn st
 
     // Lazy random hydration of 100 sampled elements spread across the full 50k range.
     let stride = ELEMENT_COUNT / SAMPLE_COUNT;
-    let t_hydrate = Instant::now();
     for sample_idx in 0..SAMPLE_COUNT {
         let elem_idx = (sample_idx * stride + (sample_idx * 37) % stride) % ELEMENT_COUNT;
         let exp = &expected[elem_idx];
@@ -304,18 +298,6 @@ fn streaming_50k_ifc4x3_cache_benchmark_and_integrity() -> Result<(), Box<dyn st
         );
         assert!(!payload.raw_step_record.is_empty());
     }
-    let hydrate_elapsed = t_hydrate.elapsed();
-
-    eprintln!(
-        "[50k IFC4.3 benchmark] step_mb={:.2} cache_mb={:.2} index_mb={:.2} synth={:?} build={:?} open={:?} hydrate_100={:?}",
-        step_bytes.len() as f64 / (1024.0 * 1024.0),
-        report.total_bytes as f64 / (1024.0 * 1024.0),
-        report.index_bytes as f64 / (1024.0 * 1024.0),
-        synth_elapsed,
-        build_elapsed,
-        open_elapsed,
-        hydrate_elapsed,
-    );
 
     // Corruption test 1: corrupted magic header.
     let bad_magic_path = temp_path("bad_magic");

@@ -56,6 +56,13 @@ rayon = { workspace = true, optional = true }
 rkyv = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+fluxbench = "0.2"
+
+[[bench]]
+name = "aecr_cache_50k"
+harness = false
+
 [features]
 default = ["rayon"]
 rayon = ["dep:rayon", "ifcr-step/rayon", "ifcr-schema/rayon", "ifcr-geom/rayon"]
