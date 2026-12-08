@@ -58,7 +58,7 @@ enum UnitDimension {
     PlaneAngle,
 }
 
-fn from_entity_reader<R: Read + Seek>(
+pub(crate) fn from_entity_reader<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
 ) -> Result<UnitContext, SchemaError> {
     let unit_assignment_id = find_unit_assignment_id(reader)?;

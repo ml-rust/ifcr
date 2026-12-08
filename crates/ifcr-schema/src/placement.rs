@@ -6,12 +6,13 @@ use ifcr_step::{
     build_inverse_graph_reader,
 };
 
+use crate::alignment::{DecodedAlignments, extract_alignments_for_placement};
 use crate::error::SchemaError;
 use crate::step_access::{
-    EntityReader, check_ref_exists, check_u32_limit, opt_entity_ref, req_entity_ref, req_list,
-    span_at, value_as_real,
+    EntityReader, check_ref_exists, check_u32_limit, collect_slots_of_type, opt_entity_ref,
+    opt_real, req_entity_ref, req_list, req_real, span_at, value_as_real,
 };
-use crate::units::UnitContext;
+use crate::units::{UnitContext, from_entity_reader};
 
 /// Sentinel parent slot indicating a root `IfcLocalPlacement` with `PlacementRelTo = $`.
 pub const NO_PARENT: u32 = u32::MAX;
@@ -164,17 +165,19 @@ pub fn build_placement_table_with_scale_reader<R: Read + Seek>(
     build_placement_table_impl(&mut ent_reader, inverse, length_to_meters)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RawLocalPlacement {
+#[derive(Debug, Clone)]
+struct RawPlacement {
     entity_id: u64,
+    entity_type: String,
     parent_id: Option<u64>,
     axis_id: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AxisKind {
     Axis3D,
     Axis2D,
+    Linear,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -202,7 +205,10 @@ fn build_placement_table_impl<R: Read + Seek>(
     reject_unsupported_placement_types(index)?;
 
     let local_tid = index.types.id_of("IFCLOCALPLACEMENT");
-    let Some(local_tid) = local_tid else {
+    let linear_tid = index.types.id_of("IFCLINEARPLACEMENT");
+    let axis_linear_slots = collect_slots_of_type(index, "IFCAXIS2PLACEMENTLINEAR");
+
+    if local_tid.is_none() && linear_tid.is_none() && axis_linear_slots.is_empty() {
         return Ok(PlacementTable {
             entity_ids: Vec::new(),
             parent_slot: Vec::new(),
@@ -212,11 +218,19 @@ fn build_placement_table_impl<R: Read + Seek>(
             product_placements: Vec::new(),
             length_to_meters,
         });
+    }
+
+    let decoded_alignments = if linear_tid.is_some() || !axis_linear_slots.is_empty() {
+        let mut units = from_entity_reader(reader)?;
+        units.length_to_meters = length_to_meters;
+        Some(extract_alignments_for_placement(reader, units)?)
+    } else {
+        None
     };
 
     let mut placement_index_slots: Vec<u32> = Vec::new();
     for (slot_usize, &tid) in index.type_ids().iter().enumerate() {
-        if tid == local_tid {
+        if Some(tid) == local_tid || Some(tid) == linear_tid {
             placement_index_slots.push(slot_usize as u32);
         }
     }
@@ -229,9 +243,9 @@ fn build_placement_table_impl<R: Read + Seek>(
         entity_ids.push(span_at(index, idx_slot)?.id);
     }
 
-    let raw_placements = hydrate_local_placements(reader, &placement_index_slots)?;
+    let raw_placements = hydrate_placements(reader, &placement_index_slots)?;
     let mut parent_slot = vec![NO_PARENT; n];
-    let mut axis_ids = Vec::with_capacity(n);
+    let mut axis_ids = Vec::with_capacity(n + axis_linear_slots.len());
 
     for (p_slot, raw) in raw_placements.iter().enumerate() {
         if let Some(parent_id) = raw.parent_id {
@@ -239,9 +253,9 @@ fn build_placement_table_impl<R: Read + Seek>(
             let Ok(ps) = entity_ids.binary_search(&parent_id) else {
                 return Err(SchemaError::InvalidAttribute {
                     entity_id: raw.entity_id,
-                    entity_type: "IFCLOCALPLACEMENT".to_owned(),
+                    entity_type: raw.entity_type.clone(),
                     attr_index: 0,
-                    detail: "PlacementRelTo must reference an IfcLocalPlacement",
+                    detail: "PlacementRelTo must reference an IfcLocalPlacement or IfcLinearPlacement",
                 });
             };
             if let Some(dst) = parent_slot.get_mut(p_slot) {
@@ -249,6 +263,9 @@ fn build_placement_table_impl<R: Read + Seek>(
             }
         }
         axis_ids.push(raw.axis_id);
+    }
+    for &slot in &axis_linear_slots {
+        axis_ids.push(span_at(index, slot)?.id);
     }
 
     let (topo_order, level_offsets) = compute_topo_levels(&entity_ids, &parent_slot)?;
@@ -258,9 +275,13 @@ fn build_placement_table_impl<R: Read + Seek>(
     let axis_map = hydrate_axes(reader, &axis_ids)?;
 
     let mut point_ids: Vec<u64> = Vec::with_capacity(axis_map.len());
+    let mut linear_point_ids: Vec<u64> = Vec::new();
     let mut dir_ids: Vec<u64> = Vec::with_capacity(axis_map.len() * 2);
     for axis_def in axis_map.values() {
-        point_ids.push(axis_def.location_id);
+        match axis_def.kind {
+            AxisKind::Axis3D | AxisKind::Axis2D => point_ids.push(axis_def.location_id),
+            AxisKind::Linear => linear_point_ids.push(axis_def.location_id),
+        }
         if let Some(id) = axis_def.axis_id {
             dir_ids.push(id);
         }
@@ -270,10 +291,22 @@ fn build_placement_table_impl<R: Read + Seek>(
     }
     point_ids.sort_unstable();
     point_ids.dedup();
+    linear_point_ids.sort_unstable();
+    linear_point_ids.dedup();
     dir_ids.sort_unstable();
     dir_ids.dedup();
 
     let point_map = hydrate_cartesian_points(reader, &point_ids)?;
+    let linear_point_map = if linear_point_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let empty_alignments = DecodedAlignments {
+            alignments: Vec::new(),
+            curve_to_alignment: HashMap::new(),
+        };
+        let alignments_ref = decoded_alignments.as_ref().unwrap_or(&empty_alignments);
+        hydrate_linear_points(reader, &linear_point_ids, alignments_ref, length_to_meters)?
+    };
     let dir_map = hydrate_directions(reader, &dir_ids)?;
 
     let mut local_matrices = Vec::with_capacity(n);
@@ -284,7 +317,13 @@ fn build_placement_table_impl<R: Read + Seek>(
                 target_id: raw.axis_id,
             });
         };
-        let mat = assemble_axis_matrix(axis_def, &point_map, &dir_map, length_to_meters)?;
+        let mat = assemble_axis_matrix(
+            axis_def,
+            &point_map,
+            &linear_point_map,
+            &dir_map,
+            length_to_meters,
+        )?;
         local_matrices.push(mat);
     }
 
@@ -292,6 +331,7 @@ fn build_placement_table_impl<R: Read + Seek>(
         reader,
         inverse,
         local_tid,
+        linear_tid,
         &placement_index_slots,
         &entity_ids,
     )?;
@@ -308,39 +348,34 @@ fn build_placement_table_impl<R: Read + Seek>(
 }
 
 fn reject_unsupported_placement_types(index: &EntityIndex) -> Result<(), SchemaError> {
-    for unsupported in [
-        "IFCGRIDPLACEMENT",
-        "IFCLINEARPLACEMENT",
-        "IFCAXIS2PLACEMENTLINEAR",
-    ] {
-        let Some(bad_tid) = index.types.id_of(unsupported) else {
-            continue;
-        };
-        for (slot, &tid) in index.type_ids().iter().enumerate() {
-            if tid == bad_tid {
-                let entity_id = index.ids().get(slot).copied().unwrap_or(0);
-                return Err(SchemaError::InvalidAttribute {
-                    entity_id,
-                    entity_type: unsupported.to_owned(),
-                    attr_index: 0,
-                    detail: "unsupported placement subtype",
-                });
-            }
+    let Some(bad_tid) = index.types.id_of("IFCGRIDPLACEMENT") else {
+        return Ok(());
+    };
+    for (slot, &tid) in index.type_ids().iter().enumerate() {
+        if tid == bad_tid {
+            let entity_id = index.ids().get(slot).copied().unwrap_or(0);
+            return Err(SchemaError::InvalidAttribute {
+                entity_id,
+                entity_type: "IFCGRIDPLACEMENT".to_owned(),
+                attr_index: 0,
+                detail: "unsupported placement subtype",
+            });
         }
     }
     Ok(())
 }
 
-fn hydrate_local_placements<R: Read + Seek>(
+fn hydrate_placements<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     placement_index_slots: &[u32],
-) -> Result<Vec<RawLocalPlacement>, SchemaError> {
+) -> Result<Vec<RawPlacement>, SchemaError> {
     let n = placement_index_slots.len();
     let ordered = reader.spans_for_slots(placement_index_slots)?;
 
     let mut out = vec![
-        RawLocalPlacement {
+        RawPlacement {
             entity_id: 0,
+            entity_type: String::new(),
             parent_id: None,
             axis_id: 0,
         };
@@ -353,8 +388,9 @@ fn hydrate_local_placements<R: Read + Seek>(
         let axis_id = req_entity_ref(&rec, 1)?;
         check_ref_exists(reader.index, rec.id, axis_id)?;
         if let Some(dst) = out.get_mut(p_slot) {
-            *dst = RawLocalPlacement {
+            *dst = RawPlacement {
                 entity_id: rec.id,
+                entity_type: rec.type_name,
                 parent_id,
                 axis_id,
             };
@@ -375,6 +411,7 @@ fn hydrate_axes<R: Read + Seek>(
         let kind = match rec.type_name.as_str() {
             "IFCAXIS2PLACEMENT3D" => AxisKind::Axis3D,
             "IFCAXIS2PLACEMENT2D" => AxisKind::Axis2D,
+            "IFCAXIS2PLACEMENTLINEAR" => AxisKind::Linear,
             _ => {
                 return Err(SchemaError::InvalidAttribute {
                     entity_id: rec.id,
@@ -389,7 +426,7 @@ fn hydrate_axes<R: Read + Seek>(
         check_ref_exists(reader.index, rec.id, location_id)?;
 
         let (axis_id, ref_dir_id) = match kind {
-            AxisKind::Axis3D => {
+            AxisKind::Axis3D | AxisKind::Linear => {
                 let a = opt_entity_ref(&rec, 1)?;
                 let r = opt_entity_ref(&rec, 2)?;
                 (a, r)
@@ -416,6 +453,76 @@ fn hydrate_axes<R: Read + Seek>(
                 ref_dir_id,
             },
         );
+    }
+
+    Ok(map)
+}
+
+type LinearPointMap = HashMap<u64, ([f64; 3], [f64; 3])>;
+
+fn hydrate_linear_points<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    linear_point_ids: &[u64],
+    decoded: &DecodedAlignments,
+    length_to_meters: f64,
+) -> Result<LinearPointMap, SchemaError> {
+    let spans = reader.spans_for_ids(linear_point_ids)?;
+    let mut map = HashMap::with_capacity(spans.len());
+
+    for span in spans {
+        let rec = reader.read_simple_span(span)?;
+        if rec.type_name != "IFCPOINTBYDISTANCEEXPRESSION" {
+            return Err(SchemaError::InvalidAttribute {
+                entity_id: rec.id,
+                entity_type: rec.type_name,
+                attr_index: 0,
+                detail: "IfcAxis2PlacementLinear Location must reference an IfcPointByDistanceExpression",
+            });
+        }
+        let station_m = req_real(&rec, 0)? * length_to_meters;
+        let offset_lateral_m = opt_real(&rec, 1)?.unwrap_or(0.0) * length_to_meters;
+        let offset_vertical_m = opt_real(&rec, 2)?.unwrap_or(0.0) * length_to_meters;
+        let offset_longitudinal_m = opt_real(&rec, 3)?.unwrap_or(0.0) * length_to_meters;
+        let basis_curve_id = req_entity_ref(&rec, 4)?;
+        check_ref_exists(reader.index, rec.id, basis_curve_id)?;
+
+        let Some(&align_idx) = decoded.curve_to_alignment.get(&basis_curve_id) else {
+            return Err(SchemaError::InvalidAttribute {
+                entity_id: rec.id,
+                entity_type: rec.type_name,
+                attr_index: 4,
+                detail: "missing Alignment3D or curve for IfcPointByDistanceExpression BasisCurve",
+            });
+        };
+        let Some(alignment) = decoded.alignments.get(align_idx) else {
+            return Err(SchemaError::InvalidAttribute {
+                entity_id: rec.id,
+                entity_type: rec.type_name,
+                attr_index: 4,
+                detail: "Alignment3D index out of bounds",
+            });
+        };
+        let Some(sample) = alignment.evaluate_at_station(station_m) else {
+            return Err(SchemaError::InvalidAttribute {
+                entity_id: rec.id,
+                entity_type: rec.type_name,
+                attr_index: 0,
+                detail: "DistanceAlong is outside Alignment3D station range",
+            });
+        };
+
+        let tx = sample.tangent_xy.cos();
+        let ty = sample.tangent_xy.sin();
+        let t_norm = (1.0 + sample.grade * sample.grade).sqrt();
+        let t3 = [tx / t_norm, ty / t_norm, sample.grade / t_norm];
+        let lat_n = [-ty, tx, 0.0];
+
+        let loc_m = [
+            sample.x + offset_longitudinal_m * t3[0] + offset_lateral_m * lat_n[0],
+            sample.y + offset_longitudinal_m * t3[1] + offset_lateral_m * lat_n[1],
+            sample.z + offset_longitudinal_m * t3[2] + offset_vertical_m,
+        ];
+        map.insert(rec.id, (loc_m, t3));
     }
 
     Ok(map)
@@ -494,90 +601,53 @@ fn hydrate_vec3_map<R: Read + Seek>(
 fn assemble_axis_matrix(
     axis_def: &AxisDef,
     point_map: &HashMap<u64, [f64; 3]>,
+    linear_point_map: &HashMap<u64, ([f64; 3], [f64; 3])>,
     dir_map: &HashMap<u64, [f64; 3]>,
     length_to_meters: f64,
 ) -> Result<[f64; 16], SchemaError> {
-    let Some(&raw_loc) = point_map.get(&axis_def.location_id) else {
-        return Err(SchemaError::DanglingRef {
-            source_id: axis_def.entity_id,
-            target_id: axis_def.location_id,
-        });
-    };
-    let loc_m = [
-        raw_loc[0] * length_to_meters,
-        raw_loc[1] * length_to_meters,
-        raw_loc[2] * length_to_meters,
-    ];
-
     match axis_def.kind {
         AxisKind::Axis3D => {
-            let raw_z = match axis_def.axis_id {
-                Some(id) => dir_map.get(&id).copied().ok_or(SchemaError::DanglingRef {
+            let Some(&raw_loc) = point_map.get(&axis_def.location_id) else {
+                return Err(SchemaError::DanglingRef {
                     source_id: axis_def.entity_id,
-                    target_id: id,
-                })?,
-                None => [0.0, 0.0, 1.0],
-            };
-            let Some(z) = normalize3(raw_z) else {
-                return Err(SchemaError::InvalidAttribute {
-                    entity_id: axis_def.entity_id,
-                    entity_type: "IFCAXIS2PLACEMENT3D".to_owned(),
-                    attr_index: 1,
-                    detail: "Axis direction must be non-zero",
+                    target_id: axis_def.location_id,
                 });
             };
-
-            let r_unit = match axis_def.ref_dir_id {
-                Some(id) => {
-                    let raw_r = dir_map.get(&id).copied().ok_or(SchemaError::DanglingRef {
-                        source_id: axis_def.entity_id,
-                        target_id: id,
-                    })?;
-                    let Some(unit) = normalize3(raw_r) else {
-                        return Err(SchemaError::InvalidAttribute {
-                            entity_id: axis_def.entity_id,
-                            entity_type: "IFCAXIS2PLACEMENT3D".to_owned(),
-                            attr_index: 2,
-                            detail: "RefDirection must be non-zero",
-                        });
-                    };
-                    unit
-                }
-                None => {
-                    // IFC4 IfcFirstProjAxis default: (1,0,0), falling back to (0,1,0) when Axis is ±X.
-                    if z[0].abs() > 1.0 - 1e-9 && z[1].abs() < 1e-9 && z[2].abs() < 1e-9 {
-                        [0.0, 1.0, 0.0]
-                    } else {
-                        [1.0, 0.0, 0.0]
-                    }
-                }
-            };
-
-            let dot = r_unit[0] * z[0] + r_unit[1] * z[1] + r_unit[2] * z[2];
-            let x_raw = [
-                r_unit[0] - dot * z[0],
-                r_unit[1] - dot * z[1],
-                r_unit[2] - dot * z[2],
+            let loc_m = [
+                raw_loc[0] * length_to_meters,
+                raw_loc[1] * length_to_meters,
+                raw_loc[2] * length_to_meters,
             ];
-            let Some(x) = normalize3(x_raw) else {
-                return Err(SchemaError::InvalidAttribute {
-                    entity_id: axis_def.entity_id,
-                    entity_type: "IFCAXIS2PLACEMENT3D".to_owned(),
-                    attr_index: 2,
-                    detail: "Axis and RefDirection must not be collinear",
+            assemble_3d_or_linear_matrix(axis_def, "IFCAXIS2PLACEMENT3D", loc_m, None, dir_map)
+        }
+        AxisKind::Linear => {
+            let Some(&(loc_m, default_tangent)) = linear_point_map.get(&axis_def.location_id)
+            else {
+                return Err(SchemaError::DanglingRef {
+                    source_id: axis_def.entity_id,
+                    target_id: axis_def.location_id,
                 });
             };
-            let y_raw = cross3(z, x);
-            let y = normalize3(y_raw).unwrap_or(y_raw);
-
-            Ok([
-                x[0], x[1], x[2], 0.0, //
-                y[0], y[1], y[2], 0.0, //
-                z[0], z[1], z[2], 0.0, //
-                loc_m[0], loc_m[1], loc_m[2], 1.0,
-            ])
+            assemble_3d_or_linear_matrix(
+                axis_def,
+                "IFCAXIS2PLACEMENTLINEAR",
+                loc_m,
+                Some(default_tangent),
+                dir_map,
+            )
         }
         AxisKind::Axis2D => {
+            let Some(&raw_loc) = point_map.get(&axis_def.location_id) else {
+                return Err(SchemaError::DanglingRef {
+                    source_id: axis_def.entity_id,
+                    target_id: axis_def.location_id,
+                });
+            };
+            let loc_m = [
+                raw_loc[0] * length_to_meters,
+                raw_loc[1] * length_to_meters,
+                raw_loc[2] * length_to_meters,
+            ];
             let raw_r = match axis_def.ref_dir_id {
                 Some(id) => dir_map.get(&id).copied().ok_or(SchemaError::DanglingRef {
                     source_id: axis_def.entity_id,
@@ -605,6 +675,83 @@ fn assemble_axis_matrix(
             ])
         }
     }
+}
+
+fn assemble_3d_or_linear_matrix(
+    axis_def: &AxisDef,
+    entity_type: &str,
+    loc_m: [f64; 3],
+    default_ref_dir: Option<[f64; 3]>,
+    dir_map: &HashMap<u64, [f64; 3]>,
+) -> Result<[f64; 16], SchemaError> {
+    let raw_z = match axis_def.axis_id {
+        Some(id) => dir_map.get(&id).copied().ok_or(SchemaError::DanglingRef {
+            source_id: axis_def.entity_id,
+            target_id: id,
+        })?,
+        None => [0.0, 0.0, 1.0],
+    };
+    let Some(z) = normalize3(raw_z) else {
+        return Err(SchemaError::InvalidAttribute {
+            entity_id: axis_def.entity_id,
+            entity_type: entity_type.to_owned(),
+            attr_index: 1,
+            detail: "Axis direction must be non-zero",
+        });
+    };
+
+    let r_unit = match axis_def.ref_dir_id {
+        Some(id) => {
+            let raw_r = dir_map.get(&id).copied().ok_or(SchemaError::DanglingRef {
+                source_id: axis_def.entity_id,
+                target_id: id,
+            })?;
+            let Some(unit) = normalize3(raw_r) else {
+                return Err(SchemaError::InvalidAttribute {
+                    entity_id: axis_def.entity_id,
+                    entity_type: entity_type.to_owned(),
+                    attr_index: 2,
+                    detail: "RefDirection must be non-zero",
+                });
+            };
+            unit
+        }
+        None => match default_ref_dir {
+            Some(tangent) => normalize3(tangent).unwrap_or([1.0, 0.0, 0.0]),
+            None => {
+                // IFC4 IfcFirstProjAxis default: (1,0,0), falling back to (0,1,0) when Axis is +-X.
+                if z[0].abs() > 1.0 - 1e-9 && z[1].abs() < 1e-9 && z[2].abs() < 1e-9 {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                }
+            }
+        },
+    };
+
+    let dot = r_unit[0] * z[0] + r_unit[1] * z[1] + r_unit[2] * z[2];
+    let x_raw = [
+        r_unit[0] - dot * z[0],
+        r_unit[1] - dot * z[1],
+        r_unit[2] - dot * z[2],
+    ];
+    let Some(x) = normalize3(x_raw) else {
+        return Err(SchemaError::InvalidAttribute {
+            entity_id: axis_def.entity_id,
+            entity_type: entity_type.to_owned(),
+            attr_index: 2,
+            detail: "Axis and RefDirection must not be collinear",
+        });
+    };
+    let y_raw = cross3(z, x);
+    let y = normalize3(y_raw).unwrap_or(y_raw);
+
+    Ok([
+        x[0], x[1], x[2], 0.0, //
+        y[0], y[1], y[2], 0.0, //
+        z[0], z[1], z[2], 0.0, //
+        loc_m[0], loc_m[1], loc_m[2], 1.0,
+    ])
 }
 
 fn compute_topo_levels(
@@ -701,7 +848,8 @@ fn compute_topo_levels(
 fn collect_product_placements<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     inverse: &InverseGraph,
-    local_tid: u32,
+    local_tid: Option<u32>,
+    linear_tid: Option<u32>,
     placement_index_slots: &[u32],
     placement_ids: &[u64],
 ) -> Result<Vec<(u64, u32)>, SchemaError> {
@@ -711,7 +859,7 @@ fn collect_product_placements<R: Read + Seek>(
             let Some(span) = reader.index.at(ref_slot as usize) else {
                 continue;
             };
-            if span.type_id == local_tid {
+            if Some(span.type_id) == local_tid || Some(span.type_id) == linear_tid {
                 continue;
             }
             candidates.push((span, p_slot as u32));
@@ -929,6 +1077,107 @@ mod tests {
         assert!(matches!(
             build_placement_table_bytes(&step_bad_rel_to, &idx_bad_rel_to, &limits),
             Err(SchemaError::InvalidAttribute { .. })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn evaluates_linear_placement_against_decoded_alignment3d()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let step = concat!(
+            "ISO-10303-21;\n",
+            "HEADER;\n",
+            "FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');\n",
+            "FILE_NAME('lin.ifc','2026-01-01T00:00:00',('A'),('O'),'P','O','A');\n",
+            "FILE_SCHEMA(('IFC4X3_ADD2'));\n",
+            "ENDSEC;\n",
+            "DATA;\n",
+            "#1 = IFCPROJECT('0000000000000000000001', $, 'P', $, $, $, $, $, #2);\n",
+            "#2 = IFCUNITASSIGNMENT((#3, #4));\n",
+            "#3 = IFCSIUNIT(*, .LENGTHUNIT., $, .METRE.);\n",
+            "#4 = IFCSIUNIT(*, .PLANEANGLEUNIT., $, .RADIAN.);\n",
+            "#5 = IFCGEOMETRICREPRESENTATIONCONTEXT($, 'Model', 3, 1.E-5, $, $);\n",
+            "#6 = IFCCOMPOSITECURVE((), .F.);\n",
+            "#7 = IFCGRADIENTCURVE((), .F., #6, $);\n",
+            "#8 = IFCSHAPEREPRESENTATION(#5, 'Axis', 'Curve3D', (#7));\n",
+            "#9 = IFCPRODUCTDEFINITIONSHAPE($, $, (#8));\n",
+            "#10 = IFCALIGNMENT('0000000000000000000010', $, 'Road', $, $, $, #9, .USERDEFINED.);\n",
+            "#11 = IFCALIGNMENTHORIZONTAL('0000000000000000000011', $, 'H', $, $, $, $);\n",
+            "#12 = IFCALIGNMENTVERTICAL('0000000000000000000012', $, 'V', $, $, $, $);\n",
+            "#13 = IFCRELNESTS('0000000000000000000013', $, $, $, #10, (#11, #12));\n",
+            "#20 = IFCCARTESIANPOINT((0.0, 0.0));\n",
+            "#21 = IFCALIGNMENTHORIZONTALSEGMENT($, $, #20, 0.0, 0.0, 0.0, 100.0, $, .LINE.);\n",
+            "#22 = IFCALIGNMENTSEGMENT('0000000000000000000022', $, 'H1', $, $, $, $, #21);\n",
+            "#23 = IFCRELNESTS('0000000000000000000023', $, $, $, #11, (#22));\n",
+            "#30 = IFCALIGNMENTVERTICALSEGMENT($, $, 0.0, 100.0, 10.0, 0.02, 0.02, $, .CONSTANTGRADIENT.);\n",
+            "#31 = IFCALIGNMENTSEGMENT('0000000000000000000031', $, 'V1', $, $, $, $, #30);\n",
+            "#32 = IFCRELNESTS('0000000000000000000032', $, $, $, #12, (#31));\n",
+            "#100 = IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(50.0), -2.0, 1.5, $, #7);\n",
+            "#101 = IFCAXIS2PLACEMENTLINEAR(#100, $, $);\n",
+            "#200 = IFCLINEARPLACEMENT($, #101, $);\n",
+            "#201 = IFCCARTESIANPOINT((0.0, 0.0, 0.5));\n",
+            "#202 = IFCAXIS2PLACEMENT3D(#201, $, $);\n",
+            "#203 = IFCLOCALPLACEMENT(#200, #202);\n",
+            "#300 = IFCBEAM('0000000000000000000300', $, 'PierCap', $, $, #203, $);\n",
+            "ENDSEC;\n",
+            "END-ISO-10303-21;\n",
+        )
+        .as_bytes();
+
+        let limits = ScanLimits::default();
+        let index = index_bytes(step, &limits)?;
+        let table_b = build_placement_table_bytes(step, &index, &limits)?;
+        let table_r = build_placement_table_reader(&mut Cursor::new(step), &index, &limits)?;
+        assert_eq!(table_b, table_r);
+        assert_eq!(table_b.len(), 2);
+
+        let s_lin = table_b.slot_of(200).ok_or("slot 200")?;
+        let s_child = table_b.slot_of(203).ok_or("slot 203")?;
+        assert_eq!(table_b.product_placement_slot(300), Some(s_child));
+
+        let world = table_b.eval_world_matrices_cpu();
+        let w_lin = world[s_lin as usize];
+        let w_child = world[s_child as usize];
+
+        // At station 50 m: x = 50, y = 0 - 2.0 = -2.0, z = 10 + 0.02*50 + 1.5 = 12.5.
+        assert!((w_lin[12] - 50.0).abs() < 1e-12);
+        assert!((w_lin[13] - (-2.0)).abs() < 1e-12);
+        assert!((w_lin[14] - 12.5).abs() < 1e-12);
+
+        // Child local placement adds +0.5 m along Z -> 13.0 m.
+        assert!((w_child[12] - 50.0).abs() < 1e-12);
+        assert!((w_child[13] - (-2.0)).abs() < 1e-12);
+        assert!((w_child[14] - 13.0).abs() < 1e-12);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_linear_placement_with_missing_alignment_or_curve()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limits = ScanLimits::default();
+
+        let missing_align = wrap_step(concat!(
+            "#10 = IFCCOMPOSITECURVE((), .F.);\n",
+            "#100 = IFCPOINTBYDISTANCEEXPRESSION(10.0, $, $, $, #10);\n",
+            "#101 = IFCAXIS2PLACEMENTLINEAR(#100, $, $);\n",
+            "#200 = IFCLINEARPLACEMENT($, #101, $);\n",
+        ));
+        let idx_missing = index_bytes(&missing_align, &limits)?;
+        assert!(matches!(
+            build_placement_table_bytes(&missing_align, &idx_missing, &limits),
+            Err(SchemaError::InvalidAttribute { .. })
+        ));
+
+        let dangling_curve = wrap_step(concat!(
+            "#100 = IFCPOINTBYDISTANCEEXPRESSION(10.0, $, $, $, #999);\n",
+            "#101 = IFCAXIS2PLACEMENTLINEAR(#100, $, $);\n",
+        ));
+        let idx_dangling = index_bytes(&dangling_curve, &limits)?;
+        assert!(matches!(
+            build_placement_table_bytes(&dangling_curve, &idx_dangling, &limits),
+            Err(SchemaError::DanglingRef { target_id: 999, .. })
         ));
 
         Ok(())
