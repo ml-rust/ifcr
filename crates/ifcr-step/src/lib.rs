@@ -2,6 +2,7 @@
 //! reference graph builder, streaming writer, and document builder.
 
 mod builder;
+mod byte_index;
 mod error;
 mod graph;
 mod header;
@@ -12,6 +13,7 @@ mod value;
 mod writer;
 
 pub use builder::{IdAllocator, StepDocument};
+pub use byte_index::{BorrowedRecord, RawArg, StepByteIndex};
 pub use error::StepError;
 pub use graph::{InverseGraph, build_inverse_graph, build_inverse_graph_reader};
 pub use header::{FileDescription, FileName, FileSchema, Header, parse_header};
