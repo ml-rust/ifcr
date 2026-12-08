@@ -314,6 +314,47 @@ pub(crate) fn req_entity_ref_slice(
     Ok(EntityRefList(items))
 }
 
+pub(crate) fn opt_entity_ref_list(rec: &EntityRecord, idx: usize) -> Result<Vec<u64>, SchemaError> {
+    let Some(val) = rec.args.get(idx) else {
+        return Ok(Vec::new());
+    };
+    match val {
+        StepValue::Null => Ok(Vec::new()),
+        StepValue::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let StepValue::EntityRef(id) = item else {
+                    return Err(invalid_attr(
+                        rec,
+                        idx,
+                        "expected entity reference inside list",
+                    ));
+                };
+                out.push(*id);
+            }
+            Ok(out)
+        }
+        _ => Err(invalid_attr(
+            rec,
+            idx,
+            "expected optional list of entity references",
+        )),
+    }
+}
+
+pub(crate) fn collect_slots_of_type(index: &EntityIndex, type_name: &str) -> Vec<u32> {
+    let Some(target_tid) = index.types.id_of(type_name) else {
+        return Vec::new();
+    };
+    let mut slots = Vec::new();
+    for (slot, &tid) in index.type_ids().iter().enumerate() {
+        if tid == target_tid {
+            slots.push(slot as u32);
+        }
+    }
+    slots
+}
+
 pub(crate) fn req_enum(rec: &EntityRecord, idx: usize) -> Result<&str, SchemaError> {
     match attr(rec, idx)? {
         StepValue::Enum(name) => Ok(name.as_str()),
@@ -332,6 +373,21 @@ pub(crate) fn opt_enum(rec: &EntityRecord, idx: usize) -> Result<Option<&str>, S
             rec,
             idx,
             "expected optional enumeration literal",
+        )),
+    }
+}
+
+pub(crate) fn opt_enum_or_str(rec: &EntityRecord, idx: usize) -> Result<Option<&str>, SchemaError> {
+    let Some(val) = rec.args.get(idx) else {
+        return Ok(None);
+    };
+    match val {
+        StepValue::Null | StepValue::Derived => Ok(None),
+        StepValue::Enum(s) | StepValue::String(s) => Ok(Some(s.as_str())),
+        _ => Err(invalid_attr(
+            rec,
+            idx,
+            "expected optional enumeration or string literal",
         )),
     }
 }
