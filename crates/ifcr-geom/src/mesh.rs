@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
 use ifcr_schema::{NO_PARENT, PlacementTable, UnitContext};
@@ -12,14 +13,27 @@ use numr::ops::{
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
+use crate::boolean::{build_axis_box_mesh, read_bounding_box};
+use crate::brep::{
+    orient_open_shell_consistent, tessellate_polygonal_face_set_oriented,
+    tessellate_surface_model_oriented,
+};
 use crate::config::TessellationConfig;
+use crate::csg::{BooleanOp, boolean_csg};
+use crate::curve::read_curve_segments_3d;
+use crate::diagnostics::{DiagnosticReason, ImportDiagnosticReport};
 use crate::error::GeomError;
+use crate::instancing::{
+    CachedProto, InstancedScene, MappedInstance, MappedMeshProto, ProtoCache, ProtoNote,
+};
+use crate::polygon::normalize_and_triangulate_polygon;
 use crate::profile::{SweptProfile2D, read_swept_profile_2d};
 use crate::step_io::{
-    EntityReader, IDENTITY_MAT4, cross3, invalid_geom, inverse_rigid_mat4, mul_mat4, normalize3,
-    opt_entity_ref, opt_string, parse_pn_index_at, read_axis2_placement_3d,
-    read_cartesian_transform_op, read_direction, read_point_list_3d_m, req_entity_ref,
-    req_entity_ref_list, req_list, req_real, resolve_face_index, value_as_i64,
+    EntityReader, IDENTITY_MAT4, cross3, det3_mat4, dist3, invalid_geom, inverse_rigid_mat4,
+    mul_mat4, normalize3, opt_bool, opt_entity_ref, opt_real, opt_string, parse_pn_index_at,
+    read_axis2_placement_3d, read_cartesian_transform_op, read_direction, read_point_list_3d_m,
+    req_entity_ref, req_entity_ref_list, req_list, req_real, resolve_face_index, transform_point3,
+    value_as_i64,
 };
 use crate::transforms::validate_float_compute_dtype;
 use crate::trimesh::TriMesh;
@@ -659,6 +673,37 @@ fn validate_host_chunk_shapes(chunk: &HostMeshChunk) -> Result<(), GeomError> {
     Ok(())
 }
 
+const DEFAULT_AXIS_WALL_THICKNESS_M: f64 = 0.2;
+const DEFAULT_AXIS_WALL_HEIGHT_M: f64 = 3.0;
+
+fn resolve_angle_to_radians_bytes(
+    bytes: &[u8],
+    index: &EntityIndex,
+    limits: &ScanLimits,
+) -> Result<f64, GeomError> {
+    if index.types.id_of("IFCREVOLVEDAREASOLID").is_some()
+        || index.types.id_of("IFCTRIMMEDCURVE").is_some()
+    {
+        Ok(UnitContext::from_bytes(bytes, index, limits)?.angle_to_radians)
+    } else {
+        Ok(1.0)
+    }
+}
+
+fn resolve_angle_to_radians_reader<R: Read + Seek>(
+    reader: &mut R,
+    index: &EntityIndex,
+    limits: &ScanLimits,
+) -> Result<f64, GeomError> {
+    if index.types.id_of("IFCREVOLVEDAREASOLID").is_some()
+        || index.types.id_of("IFCTRIMMEDCURVE").is_some()
+    {
+        Ok(UnitContext::from_reader(reader, index, limits)?.angle_to_radians)
+    } else {
+        Ok(1.0)
+    }
+}
+
 /// Tessellates all `IfcProduct` shapes from an in-memory STEP byte slice into a [`HostMeshChunk`].
 pub fn tessellate_products_bytes(
     bytes: &[u8],
@@ -668,13 +713,9 @@ pub fn tessellate_products_bytes(
     config: &TessellationConfig,
     limits: &ScanLimits,
 ) -> Result<HostMeshChunk, GeomError> {
-    let angle_to_radians = if index.types.id_of("IFCREVOLVEDAREASOLID").is_some() {
-        UnitContext::from_bytes(bytes, index, limits)?.angle_to_radians
-    } else {
-        1.0
-    };
-    let mut reader = EntityReader::from_bytes(bytes, index, limits);
-    tessellate_products_impl(&mut reader, inverse, placements, angle_to_radians, config)
+    let (chunk, _) =
+        tessellate_products_with_report_bytes(bytes, index, inverse, placements, config, limits)?;
+    Ok(chunk)
 }
 
 /// Tessellates all `IfcProduct` shapes from a seekable STEP stream into a [`HostMeshChunk`].
@@ -686,13 +727,75 @@ pub fn tessellate_products_reader<R: Read + Seek>(
     config: &TessellationConfig,
     limits: &ScanLimits,
 ) -> Result<HostMeshChunk, GeomError> {
-    let angle_to_radians = if index.types.id_of("IFCREVOLVEDAREASOLID").is_some() {
-        UnitContext::from_reader(reader, index, limits)?.angle_to_radians
-    } else {
-        1.0
-    };
+    let (chunk, _) =
+        tessellate_products_with_report_reader(reader, index, inverse, placements, config, limits)?;
+    Ok(chunk)
+}
+
+/// Tessellates all `IfcProduct` shapes from an in-memory STEP byte slice, returning both the
+/// [`HostMeshChunk`] and a structured [`ImportDiagnosticReport`] with zero silent drops.
+pub fn tessellate_products_with_report_bytes(
+    bytes: &[u8],
+    index: &EntityIndex,
+    inverse: &InverseGraph,
+    placements: &PlacementTable,
+    config: &TessellationConfig,
+    limits: &ScanLimits,
+) -> Result<(HostMeshChunk, ImportDiagnosticReport), GeomError> {
+    let angle_to_radians = resolve_angle_to_radians_bytes(bytes, index, limits)?;
+    let mut reader = EntityReader::from_bytes(bytes, index, limits);
+    tessellate_products_impl(&mut reader, inverse, placements, angle_to_radians, config)
+}
+
+/// Tessellates all `IfcProduct` shapes from a seekable STEP stream, returning both the
+/// [`HostMeshChunk`] and a structured [`ImportDiagnosticReport`] with zero silent drops.
+pub fn tessellate_products_with_report_reader<R: Read + Seek>(
+    reader: &mut R,
+    index: &EntityIndex,
+    inverse: &InverseGraph,
+    placements: &PlacementTable,
+    config: &TessellationConfig,
+    limits: &ScanLimits,
+) -> Result<(HostMeshChunk, ImportDiagnosticReport), GeomError> {
+    let angle_to_radians = resolve_angle_to_radians_reader(reader, index, limits)?;
     let mut ent_reader = EntityReader::from_reader(reader, index, limits);
     tessellate_products_impl(
+        &mut ent_reader,
+        inverse,
+        placements,
+        angle_to_radians,
+        config,
+    )
+}
+
+/// Tessellates all `IfcProduct` shapes from an in-memory STEP byte slice into an [`InstancedScene`]
+/// that separates shared `IfcMappedItem` prototypes from unique world-space meshes.
+pub fn tessellate_products_instanced_bytes(
+    bytes: &[u8],
+    index: &EntityIndex,
+    inverse: &InverseGraph,
+    placements: &PlacementTable,
+    config: &TessellationConfig,
+    limits: &ScanLimits,
+) -> Result<InstancedScene, GeomError> {
+    let angle_to_radians = resolve_angle_to_radians_bytes(bytes, index, limits)?;
+    let mut reader = EntityReader::from_bytes(bytes, index, limits);
+    tessellate_products_instanced_impl(&mut reader, inverse, placements, angle_to_radians, config)
+}
+
+/// Tessellates all `IfcProduct` shapes from a seekable STEP stream into an [`InstancedScene`]
+/// that separates shared `IfcMappedItem` prototypes from unique world-space meshes.
+pub fn tessellate_products_instanced_reader<R: Read + Seek>(
+    reader: &mut R,
+    index: &EntityIndex,
+    inverse: &InverseGraph,
+    placements: &PlacementTable,
+    config: &TessellationConfig,
+    limits: &ScanLimits,
+) -> Result<InstancedScene, GeomError> {
+    let angle_to_radians = resolve_angle_to_radians_reader(reader, index, limits)?;
+    let mut ent_reader = EntityReader::from_reader(reader, index, limits);
+    tessellate_products_instanced_impl(
         &mut ent_reader,
         inverse,
         placements,
@@ -716,13 +819,39 @@ impl ElementGeomBuilder {
     }
 }
 
-fn tessellate_products_impl<R: Read + Seek>(
-    reader: &mut EntityReader<'_, R>,
-    inverse: &InverseGraph,
+struct TessContext<'a, 'r, R: Read + Seek> {
+    reader: &'a mut EntityReader<'r, R>,
+    inverse: &'a InverseGraph,
+    length_to_meters: f64,
+    angle_to_radians: f64,
+    config: &'a TessellationConfig,
+    proto_cache: &'a mut ProtoCache,
+    visiting_reprs: &'a mut Vec<u64>,
+    emitted_proto_notes: HashSet<u64>,
+}
+
+#[derive(Default)]
+struct ProductEval {
+    mapped: Vec<(u64, [f64; 16])>,
+    direct: TriMesh,
+    notes: Vec<ProtoNote>,
+    had_body_repr: bool,
+    axis_repr_ids: Vec<u64>,
+    box_repr_ids: Vec<u64>,
+    ignored_idents: Vec<String>,
+}
+
+impl ProductEval {
+    fn is_empty(&self) -> bool {
+        self.mapped.is_empty() && self.direct.is_empty()
+    }
+}
+
+fn validate_units_and_config(
     placements: &PlacementTable,
     angle_to_radians: f64,
     config: &TessellationConfig,
-) -> Result<HostMeshChunk, GeomError> {
+) -> Result<f64, GeomError> {
     config.validate()?;
     let scale = placements.length_to_meters;
     if !scale.is_finite() || scale <= 0.0 {
@@ -739,36 +868,96 @@ fn tessellate_products_impl<R: Read + Seek>(
             detail: "angle_to_radians must be finite and positive",
         });
     }
+    Ok(scale)
+}
 
-    let product_pairs = collect_product_shapes(reader, inverse)?;
+fn tessellate_products_impl<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    inverse: &InverseGraph,
+    placements: &PlacementTable,
+    angle_to_radians: f64,
+    config: &TessellationConfig,
+) -> Result<(HostMeshChunk, ImportDiagnosticReport), GeomError> {
+    let scale = validate_units_and_config(placements, angle_to_radians, config)?;
+    let product_triples = collect_product_shapes(reader, inverse)?;
+
+    let mut proto_cache = ProtoCache::new();
+    let mut visiting = Vec::new();
+    let mut ctx = TessContext {
+        reader,
+        inverse,
+        length_to_meters: scale,
+        angle_to_radians,
+        config,
+        proto_cache: &mut proto_cache,
+        visiting_reprs: &mut visiting,
+        emitted_proto_notes: HashSet::new(),
+    };
+
+    let mut report = ImportDiagnosticReport::new();
+    let (host_to_openings, opening_meshes, world_mats) =
+        prepare_void_openings(&mut ctx, placements, &product_triples, &mut report)?;
+
     let mut chunk = HostMeshChunk::new();
     let mut elem = ElementGeomBuilder::default();
     let shift = config.origin_shift_m;
 
-    for (product_id, pds_id) in product_pairs {
-        elem.clear();
-        let pds_rec = reader.read_simple(product_id, pds_id)?;
-        if pds_rec.type_name != "IFCPRODUCTDEFINITIONSHAPE" {
+    for (product_id, product_type, pds_id) in product_triples {
+        if config.skip_opening_elements && product_type == "IFCOPENINGELEMENT" {
             continue;
         }
-        let repr_ids = req_entity_ref_list(&pds_rec, 2)?;
-        for repr_id in repr_ids {
-            traverse_representation(
-                reader,
-                pds_rec.id,
-                repr_id,
-                IDENTITY_MAT4,
-                0,
-                scale,
-                angle_to_radians,
+        report.total_products += 1;
+        elem.clear();
+
+        let mut eval = evaluate_product(&mut ctx, product_id, &product_type, pds_id)?;
+        let mapped_count = eval.mapped.len();
+
+        if let Some(opening_ids) = host_to_openings.get(&product_id)
+            && !eval.is_empty()
+        {
+            materialize_mapped_into_direct(&mut eval, ctx.proto_cache, config)?;
+            apply_openings_to_mesh(
+                product_id,
+                &product_type,
+                opening_ids,
+                &opening_meshes,
+                placements,
+                &world_mats,
                 config,
-                &mut elem,
+                &mut eval.direct,
+                &mut eval.notes,
             )?;
         }
 
-        if elem.positions.is_empty() || elem.indices.is_empty() {
+        push_product_notes(&mut eval, &mut report, product_id, &product_type);
+
+        if eval.is_empty() {
+            report.skipped_count += 1;
             continue;
         }
+
+        if !eval.direct.is_empty() {
+            append_chunk_with_normals(&eval.direct.verts, &eval.direct.tris, config, &mut elem)?;
+        }
+        for &(proto_id, xform) in &eval.mapped {
+            if let Some(cached) = ctx.proto_cache.get(proto_id) {
+                append_transformed_mesh_with_normals(&cached.mesh, xform, config, &mut elem)?;
+            }
+        }
+
+        if elem.positions.is_empty() || elem.indices.is_empty() {
+            report.skipped_count += 1;
+            report.push(
+                product_id,
+                product_type,
+                DiagnosticReason::EmptyGeometry,
+                "product produced zero triangles after tessellation",
+            );
+            continue;
+        }
+
+        report.tessellated_count += 1;
+        report.instanced_count += mapped_count;
 
         let elem_idx_usize = chunk.element_ids.len();
         let elem_idx = i32::try_from(elem_idx_usize).map_err(|_| GeomError::LimitExceeded {
@@ -831,30 +1020,366 @@ fn tessellate_products_impl<R: Read + Seek>(
         );
     }
 
-    Ok(chunk)
+    Ok((chunk, report))
+}
+
+fn tessellate_products_instanced_impl<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    inverse: &InverseGraph,
+    placements: &PlacementTable,
+    angle_to_radians: f64,
+    config: &TessellationConfig,
+) -> Result<InstancedScene, GeomError> {
+    let scale = validate_units_and_config(placements, angle_to_radians, config)?;
+    let product_triples = collect_product_shapes(reader, inverse)?;
+
+    let mut proto_cache = ProtoCache::new();
+    let mut visiting = Vec::new();
+    let mut ctx = TessContext {
+        reader,
+        inverse,
+        length_to_meters: scale,
+        angle_to_radians,
+        config,
+        proto_cache: &mut proto_cache,
+        visiting_reprs: &mut visiting,
+        emitted_proto_notes: HashSet::new(),
+    };
+
+    let mut scene = InstancedScene::new();
+    let (host_to_openings, opening_meshes, mut world_mats) = prepare_void_openings(
+        &mut ctx,
+        placements,
+        &product_triples,
+        &mut scene.diagnostics,
+    )?;
+    if world_mats.is_empty() && !placements.is_empty() {
+        world_mats = placements.eval_world_matrices_cpu();
+    }
+
+    let mut inserted_protos: HashSet<u64> = HashSet::new();
+    let shift = config.origin_shift_m;
+
+    for (product_id, product_type, pds_id) in product_triples {
+        if config.skip_opening_elements && product_type == "IFCOPENINGELEMENT" {
+            continue;
+        }
+        scene.diagnostics.total_products += 1;
+
+        let mut eval = evaluate_product(&mut ctx, product_id, &product_type, pds_id)?;
+
+        if let Some(opening_ids) = host_to_openings.get(&product_id)
+            && !eval.is_empty()
+        {
+            materialize_mapped_into_direct(&mut eval, ctx.proto_cache, config)?;
+            apply_openings_to_mesh(
+                product_id,
+                &product_type,
+                opening_ids,
+                &opening_meshes,
+                placements,
+                &world_mats,
+                config,
+                &mut eval.direct,
+                &mut eval.notes,
+            )?;
+        }
+
+        push_product_notes(&mut eval, &mut scene.diagnostics, product_id, &product_type);
+
+        if eval.is_empty() {
+            scene.diagnostics.skipped_count += 1;
+            continue;
+        }
+
+        let product_world_mat = lookup_product_world_mat(placements, &world_mats, product_id);
+        let mut emitted_any = false;
+
+        for (proto_id, item_xform) in eval.mapped {
+            let Some(cached) = ctx.proto_cache.get(proto_id) else {
+                continue;
+            };
+            if cached.mesh.is_empty() {
+                continue;
+            }
+            if inserted_protos.insert(proto_id) {
+                scene.protos.push(MappedMeshProto {
+                    proto_id,
+                    mesh: cached.mesh.clone(),
+                });
+            }
+            let mut world_transform = mul_mat4(product_world_mat, item_xform);
+            world_transform[12] -= shift[0];
+            world_transform[13] -= shift[1];
+            world_transform[14] -= shift[2];
+            scene.instances.push(MappedInstance {
+                proto_id,
+                entity_id: product_id,
+                world_transform,
+            });
+            scene.diagnostics.instanced_count += 1;
+            emitted_any = true;
+        }
+
+        if !eval.direct.is_empty() {
+            let mut world_mesh = eval.direct;
+            world_mesh.transform(product_world_mat);
+            if shift != [0.0; 3] {
+                for v in &mut world_mesh.verts {
+                    v[0] -= shift[0];
+                    v[1] -= shift[1];
+                    v[2] -= shift[2];
+                }
+            }
+            scene.unique_meshes.push((product_id, world_mesh));
+            emitted_any = true;
+        }
+
+        if emitted_any {
+            scene.diagnostics.tessellated_count += 1;
+        } else {
+            scene.diagnostics.skipped_count += 1;
+            scene.diagnostics.push(
+                product_id,
+                product_type,
+                DiagnosticReason::EmptyGeometry,
+                "product produced zero triangles",
+            );
+        }
+    }
+
+    Ok(scene)
+}
+
+fn push_product_notes(
+    eval: &mut ProductEval,
+    report: &mut ImportDiagnosticReport,
+    product_id: u64,
+    product_type: &str,
+) {
+    let has_skip_reason = eval.notes.iter().any(|n| {
+        matches!(
+            n.reason,
+            DiagnosticReason::UnsupportedRepresentation
+                | DiagnosticReason::UnsupportedProfile
+                | DiagnosticReason::EmptyGeometry
+        )
+    });
+    for note in eval.notes.drain(..) {
+        report.push(note.entity_id, note.entity_type, note.reason, note.detail);
+    }
+    if eval.is_empty() && !has_skip_reason {
+        if !eval.ignored_idents.is_empty() || !eval.axis_repr_ids.is_empty() {
+            report.push(
+                product_id,
+                product_type,
+                DiagnosticReason::UnsupportedRepresentation,
+                format!(
+                    "product has no supported 'Body' representation (only: {})",
+                    eval.ignored_idents.join(", ")
+                ),
+            );
+        } else {
+            report.push(
+                product_id,
+                product_type,
+                DiagnosticReason::EmptyGeometry,
+                "product shape representations yielded zero triangles",
+            );
+        }
+    }
+}
+
+type VoidOpeningPrep = (
+    HashMap<u64, Vec<u64>>,
+    HashMap<u64, TriMesh>,
+    Vec<[f64; 16]>,
+);
+
+fn prepare_void_openings<R: Read + Seek>(
+    ctx: &mut TessContext<'_, '_, R>,
+    placements: &PlacementTable,
+    product_triples: &[(u64, String, u64)],
+    report: &mut ImportDiagnosticReport,
+) -> Result<VoidOpeningPrep, GeomError> {
+    if !ctx.config.apply_void_openings {
+        return Ok((HashMap::new(), HashMap::new(), Vec::new()));
+    }
+    let index = ctx.reader.index;
+    let Some(void_tid) = index.types.id_of("IFCRELVOIDSELEMENT") else {
+        return Ok((HashMap::new(), HashMap::new(), Vec::new()));
+    };
+
+    let product_map: HashMap<u64, (&str, u64)> = product_triples
+        .iter()
+        .map(|(id, ty, pds)| (*id, (ty.as_str(), *pds)))
+        .collect();
+
+    let mut host_to_openings: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut opening_ids_needed: Vec<u64> = Vec::new();
+    let mut missing_records: Vec<(u64, String, String)> = Vec::new();
+
+    for (slot, &tid) in index.type_ids().iter().enumerate() {
+        if tid != void_tid {
+            continue;
+        }
+        let Some(span) = index.at(slot) else {
+            continue;
+        };
+        if index.type_name(span.type_id) == Some(COMPLEX_TYPE_NAME) {
+            continue;
+        }
+        let rel_rec = ctx.reader.read_simple_span(span)?;
+        let host_id = req_entity_ref(&rel_rec, 4)?;
+        let opening_id = req_entity_ref(&rel_rec, 5)?;
+        if !product_map.contains_key(&host_id) {
+            missing_records.push((
+                host_id,
+                "IFCPRODUCT".to_owned(),
+                format!(
+                    "IfcRelVoidsElement #{} references host #{} without tessellatable shape",
+                    rel_rec.id, host_id
+                ),
+            ));
+            continue;
+        }
+        if !product_map.contains_key(&opening_id) {
+            missing_records.push((
+                host_id,
+                product_map
+                    .get(&host_id)
+                    .map(|(t, _)| (*t).to_owned())
+                    .unwrap_or_else(|| "IFCPRODUCT".to_owned()),
+                format!(
+                    "IfcRelVoidsElement #{} references opening #{} without tessellatable shape",
+                    rel_rec.id, opening_id
+                ),
+            ));
+            continue;
+        }
+        host_to_openings
+            .entry(host_id)
+            .or_default()
+            .push(opening_id);
+        opening_ids_needed.push(opening_id);
+    }
+
+    for (eid, ety, detail) in missing_records {
+        report.push(eid, ety, DiagnosticReason::MissingHostOpening, detail);
+    }
+
+    for openings in host_to_openings.values_mut() {
+        openings.sort_unstable();
+        openings.dedup();
+    }
+    opening_ids_needed.sort_unstable();
+    opening_ids_needed.dedup();
+
+    let mut opening_meshes = HashMap::with_capacity(opening_ids_needed.len());
+    for opening_id in opening_ids_needed {
+        if let Some(&(op_type, op_pds)) = product_map.get(&opening_id) {
+            let mut op_eval = evaluate_product(ctx, opening_id, op_type, op_pds)?;
+            materialize_mapped_into_direct(&mut op_eval, ctx.proto_cache, ctx.config)?;
+            if !op_eval.direct.is_empty() {
+                opening_meshes.insert(opening_id, op_eval.direct);
+            }
+        }
+    }
+
+    let world_mats = placements.eval_world_matrices_cpu();
+    Ok((host_to_openings, opening_meshes, world_mats))
+}
+
+fn lookup_product_world_mat(
+    placements: &PlacementTable,
+    world_mats: &[[f64; 16]],
+    product_id: u64,
+) -> [f64; 16] {
+    match placements.product_placement_slot(product_id) {
+        Some(slot) if slot != NO_PARENT => world_mats
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(IDENTITY_MAT4),
+        _ => IDENTITY_MAT4,
+    }
+}
+
+fn materialize_mapped_into_direct(
+    eval: &mut ProductEval,
+    proto_cache: &ProtoCache,
+    config: &TessellationConfig,
+) -> Result<(), GeomError> {
+    if eval.mapped.is_empty() {
+        return Ok(());
+    }
+    for (proto_id, xform) in eval.mapped.drain(..) {
+        if let Some(cached) = proto_cache.get(proto_id)
+            && !cached.mesh.is_empty()
+        {
+            let mut m = cached.mesh.clone();
+            m.transform(xform);
+            eval.direct.merge(&m, config)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_openings_to_mesh(
+    host_id: u64,
+    host_type: &str,
+    opening_ids: &[u64],
+    opening_meshes: &HashMap<u64, TriMesh>,
+    placements: &PlacementTable,
+    world_mats: &[[f64; 16]],
+    config: &TessellationConfig,
+    host_mesh: &mut TriMesh,
+    notes: &mut Vec<ProtoNote>,
+) -> Result<(), GeomError> {
+    let m_host = lookup_product_world_mat(placements, world_mats, host_id);
+    let m_host_inv = inverse_rigid_mat4(m_host);
+
+    for &opening_id in opening_ids {
+        let Some(op_local) = opening_meshes.get(&opening_id) else {
+            notes.push(ProtoNote {
+                entity_id: host_id,
+                entity_type: host_type.to_owned(),
+                reason: DiagnosticReason::MissingHostOpening,
+                detail: format!("opening #{opening_id} yielded empty geometry for host #{host_id}"),
+            });
+            continue;
+        };
+        let m_op = lookup_product_world_mat(placements, world_mats, opening_id);
+        let m_rel = mul_mat4(m_host_inv, m_op);
+        let mut op_in_host = op_local.clone();
+        op_in_host.transform(m_rel);
+        *host_mesh = boolean_csg(host_mesh, &op_in_host, BooleanOp::Difference, config)?;
+    }
+    Ok(())
 }
 
 fn collect_product_shapes<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     inverse: &InverseGraph,
-) -> Result<Vec<(u64, u64)>, GeomError> {
-    let Some(pds_tid) = reader.index.types.id_of("IFCPRODUCTDEFINITIONSHAPE") else {
+) -> Result<Vec<(u64, String, u64)>, GeomError> {
+    let index = reader.index;
+    let Some(pds_tid) = index.types.id_of("IFCPRODUCTDEFINITIONSHAPE") else {
         return Ok(Vec::new());
     };
 
-    let mut pairs = Vec::new();
-    for (pds_slot, &tid) in reader.index.type_ids().iter().enumerate() {
+    let mut triples: Vec<(u64, String, u64)> = Vec::new();
+    for (pds_slot, &tid) in index.type_ids().iter().enumerate() {
         if tid != pds_tid {
             continue;
         }
-        let Some(&pds_id) = reader.index.ids().get(pds_slot) else {
+        let Some(&pds_id) = index.ids().get(pds_slot) else {
             continue;
         };
         for &ref_slot in inverse.referrers(pds_slot) {
-            let Some(span) = reader.index.at(ref_slot as usize) else {
+            let Some(span) = index.at(ref_slot as usize) else {
                 continue;
             };
-            if reader.index.type_name(span.type_id) == Some(COMPLEX_TYPE_NAME) {
+            if index.type_name(span.type_id) == Some(COMPLEX_TYPE_NAME) {
                 continue;
             }
             let rec = reader.read_simple_span(span)?;
@@ -862,53 +1387,129 @@ fn collect_product_shapes<R: Read + Seek>(
                 continue;
             }
             if rec.args.get(6) == Some(&StepValue::EntityRef(pds_id)) {
-                pairs.push((rec.id, pds_id));
+                triples.push((rec.id, rec.type_name, pds_id));
             }
         }
     }
 
-    pairs.sort_unstable();
-    pairs.dedup();
-    Ok(pairs)
+    triples.sort_unstable_by_key(|(id, _, pds)| (*id, *pds));
+    triples.dedup_by_key(|(id, _, pds)| (*id, *pds));
+    Ok(triples)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn traverse_representation<R: Read + Seek>(
-    reader: &mut EntityReader<'_, R>,
-    source_id: u64,
-    repr_id: u64,
-    xform: [f64; 16],
-    depth: usize,
-    length_to_meters: f64,
-    angle_to_radians: f64,
-    config: &TessellationConfig,
-    out: &mut ElementGeomBuilder,
-) -> Result<(), GeomError> {
-    let rec = reader.read_simple(source_id, repr_id)?;
-    if rec.type_name != "IFCSHAPEREPRESENTATION" {
-        return Ok(());
-    }
-    if let Some(ident) = opt_string(&rec, 1)?
-        && is_ignored_repr_identifier(ident)
-    {
-        return Ok(());
+fn evaluate_product<R: Read + Seek>(
+    ctx: &mut TessContext<'_, '_, R>,
+    product_id: u64,
+    product_type: &str,
+    pds_id: u64,
+) -> Result<ProductEval, GeomError> {
+    let mut eval = ProductEval::default();
+    let pds_rec = ctx.reader.read_simple(product_id, pds_id)?;
+    if pds_rec.type_name != "IFCPRODUCTDEFINITIONSHAPE" {
+        eval.notes.push(ProtoNote {
+            entity_id: product_id,
+            entity_type: product_type.to_owned(),
+            reason: DiagnosticReason::UnsupportedRepresentation,
+            detail: format!(
+                "expected IFCPRODUCTDEFINITIONSHAPE, found {}",
+                pds_rec.type_name
+            ),
+        });
+        return Ok(eval);
     }
 
-    let item_ids = req_entity_ref_list(&rec, 3)?;
-    for item_id in item_ids {
-        traverse_item(
-            reader,
-            rec.id,
-            item_id,
-            xform,
-            depth,
-            length_to_meters,
-            angle_to_radians,
-            config,
-            out,
-        )?;
+    let prefer_upward_z = is_upward_shell_type(product_type);
+    let repr_ids = req_entity_ref_list(&pds_rec, 2)?;
+
+    for repr_id in repr_ids {
+        let repr_rec = ctx.reader.read_simple(pds_rec.id, repr_id)?;
+        if repr_rec.type_name != "IFCSHAPEREPRESENTATION" {
+            eval.notes.push(ProtoNote {
+                entity_id: repr_rec.id,
+                entity_type: repr_rec.type_name,
+                reason: DiagnosticReason::UnsupportedRepresentation,
+                detail: "non-IfcShapeRepresentation entry skipped".to_owned(),
+            });
+            continue;
+        }
+        let ident = opt_string(&repr_rec, 1)?.map(str::to_owned);
+        if let Some(ref id_str) = ident {
+            if id_str.eq_ignore_ascii_case("Axis") {
+                eval.axis_repr_ids.push(repr_id);
+                eval.ignored_idents.push(id_str.clone());
+                continue;
+            }
+            if id_str.eq_ignore_ascii_case("Box") {
+                eval.box_repr_ids.push(repr_id);
+                eval.ignored_idents.push(id_str.clone());
+                continue;
+            }
+            if is_ignored_repr_identifier(id_str) {
+                eval.ignored_idents.push(id_str.clone());
+                continue;
+            }
+            if id_str.eq_ignore_ascii_case("Body") {
+                eval.had_body_repr = true;
+            }
+        }
+
+        let item_ids = req_entity_ref_list(&repr_rec, 3)?;
+        for item_id in item_ids {
+            traverse_top_item(
+                ctx,
+                repr_rec.id,
+                item_id,
+                IDENTITY_MAT4,
+                0,
+                prefer_upward_z,
+                &mut eval,
+            )?;
+        }
     }
-    Ok(())
+
+    if eval.is_empty()
+        && !eval.had_body_repr
+        && ctx.config.axis_wall_fallback
+        && is_wall_type(product_type)
+        && !eval.axis_repr_ids.is_empty()
+    {
+        let mut fallback_mesh = TriMesh::new();
+        for &axis_repr_id in &eval.axis_repr_ids {
+            let sub = extrude_axis_wall_representation(ctx, product_id, axis_repr_id)?;
+            fallback_mesh.merge(&sub, ctx.config)?;
+        }
+        if !fallback_mesh.is_empty() {
+            eval.direct = fallback_mesh;
+            eval.notes.push(ProtoNote {
+                entity_id: product_id,
+                entity_type: product_type.to_owned(),
+                reason: DiagnosticReason::AxisFallbackExtrusion,
+                detail:
+                    "wall has 'Axis' representation without 'Body'; extruded fallback wall prism"
+                        .to_owned(),
+            });
+        }
+    }
+
+    if eval.is_empty() && !eval.had_body_repr && !eval.box_repr_ids.is_empty() {
+        let mut proxy_mesh = TriMesh::new();
+        for &box_repr_id in &eval.box_repr_ids {
+            let sub = tessellate_box_proxy_representation(ctx, box_repr_id)?;
+            proxy_mesh.merge(&sub, ctx.config)?;
+        }
+        if !proxy_mesh.is_empty() {
+            eval.direct = proxy_mesh;
+            eval.notes.push(ProtoNote {
+                entity_id: product_id,
+                entity_type: product_type.to_owned(),
+                reason: DiagnosticReason::ProxyFallback,
+                detail: "element has no 'Body' representation; using 'Box' proxy geometry"
+                    .to_owned(),
+            });
+        }
+    }
+
+    Ok(eval)
 }
 
 fn is_ignored_repr_identifier(ident: &str) -> bool {
@@ -924,66 +1525,239 @@ fn is_ignored_repr_identifier(ident: &str) -> bool {
         || ident.eq_ignore_ascii_case("SurveyPoints")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn traverse_item<R: Read + Seek>(
-    reader: &mut EntityReader<'_, R>,
+#[inline]
+fn is_upward_shell_type(product_type: &str) -> bool {
+    matches!(product_type, "IFCROOF" | "IFCSLAB")
+}
+
+#[inline]
+fn is_wall_type(product_type: &str) -> bool {
+    matches!(
+        product_type,
+        "IFCWALL" | "IFCWALLSTANDARDCASE" | "IFCWALLELEMENTEDCASE"
+    )
+}
+
+fn traverse_top_item<R: Read + Seek>(
+    ctx: &mut TessContext<'_, '_, R>,
     source_id: u64,
     item_id: u64,
     xform: [f64; 16],
     depth: usize,
-    length_to_meters: f64,
-    angle_to_radians: f64,
-    config: &TessellationConfig,
-    out: &mut ElementGeomBuilder,
+    prefer_upward_z: bool,
+    eval: &mut ProductEval,
 ) -> Result<(), GeomError> {
-    let rec = reader.read_simple(source_id, item_id)?;
+    let rec = ctx.reader.read_simple(source_id, item_id)?;
     if rec.type_name == "IFCMAPPEDITEM" {
-        let next_depth = depth + 1;
-        if next_depth > config.max_repr_depth {
-            return Err(GeomError::LimitExceeded {
-                kind: "max_repr_depth",
-                actual: next_depth as u64,
-                limit: config.max_repr_depth as u64,
-            });
-        }
-        let map_id = req_entity_ref(&rec, 0)?;
-        let target_id = opt_entity_ref(&rec, 1)?;
-        let map_rec = reader.read_simple(rec.id, map_id)?;
-        if map_rec.type_name != "IFCREPRESENTATIONMAP" {
-            return Err(invalid_geom(
-                map_rec.id,
-                &map_rec.type_name,
-                "MappingSource must reference IfcRepresentationMap",
-            ));
-        }
-        let origin_id = req_entity_ref(&map_rec, 0)?;
-        let mapped_repr_id = req_entity_ref(&map_rec, 1)?;
-        let m_origin = read_axis2_placement_3d(reader, map_rec.id, origin_id, length_to_meters)?;
-        let m_target = match target_id {
-            Some(id) => read_cartesian_transform_op(reader, rec.id, id, length_to_meters)?,
-            None => IDENTITY_MAT4,
-        };
-        let m_item = mul_mat4(m_target, inverse_rigid_mat4(m_origin));
+        let (mapped_repr_id, m_item, next_depth) = resolve_mapped_item(ctx, &rec, depth)?;
         let next_xform = mul_mat4(xform, m_item);
-        return traverse_representation(
-            reader,
-            map_rec.id,
-            mapped_repr_id,
-            next_xform,
-            next_depth,
-            length_to_meters,
-            angle_to_radians,
-            config,
-            out,
-        );
+        ensure_proto_cached(ctx, mapped_repr_id, next_depth, prefer_upward_z)?;
+        let Some(cached) = ctx.proto_cache.get(mapped_repr_id) else {
+            return Ok(());
+        };
+        let is_empty = cached.mesh.is_empty();
+        let notes_clone = cached.notes.clone();
+        if is_empty {
+            eval.notes.extend(notes_clone);
+            return Ok(());
+        }
+        if ctx.emitted_proto_notes.insert(mapped_repr_id) {
+            eval.notes.extend(notes_clone);
+        }
+        eval.mapped.push((mapped_repr_id, next_xform));
+        return Ok(());
     }
 
-    let mut mesh = eval_local_item(reader, &rec, 0, length_to_meters, angle_to_radians, config)?;
+    let mut mesh = eval_local_item_with_diag(
+        ctx.reader,
+        &rec,
+        0,
+        ctx.length_to_meters,
+        ctx.angle_to_radians,
+        ctx.config,
+        prefer_upward_z,
+        &mut eval.notes,
+    )?;
     if mesh.is_empty() {
         return Ok(());
     }
     mesh.transform(xform);
-    append_chunk_with_normals(&mesh.verts, &mesh.tris, config, out)
+    eval.direct.merge(&mesh, ctx.config)
+}
+
+fn resolve_mapped_item<R: Read + Seek>(
+    ctx: &mut TessContext<'_, '_, R>,
+    rec: &EntityRecord,
+    depth: usize,
+) -> Result<(u64, [f64; 16], usize), GeomError> {
+    let next_depth = depth + 1;
+    if next_depth > ctx.config.max_repr_depth {
+        return Err(GeomError::LimitExceeded {
+            kind: "max_repr_depth",
+            actual: next_depth as u64,
+            limit: ctx.config.max_repr_depth as u64,
+        });
+    }
+    let map_id = req_entity_ref(rec, 0)?;
+    let target_id = opt_entity_ref(rec, 1)?;
+    let map_rec = ctx.reader.read_simple(rec.id, map_id)?;
+    if map_rec.type_name != "IFCREPRESENTATIONMAP" {
+        return Err(invalid_geom(
+            map_rec.id,
+            &map_rec.type_name,
+            "MappingSource must reference IfcRepresentationMap",
+        ));
+    }
+    let origin_id = req_entity_ref(&map_rec, 0)?;
+    let mapped_repr_id = req_entity_ref(&map_rec, 1)?;
+    let m_origin =
+        read_axis2_placement_3d(ctx.reader, map_rec.id, origin_id, ctx.length_to_meters)?;
+    let m_target = match target_id {
+        Some(id) => read_cartesian_transform_op(ctx.reader, rec.id, id, ctx.length_to_meters)?,
+        None => IDENTITY_MAT4,
+    };
+    let m_item = mul_mat4(m_target, inverse_rigid_mat4(m_origin));
+    Ok((mapped_repr_id, m_item, next_depth))
+}
+
+fn ensure_proto_cached<R: Read + Seek>(
+    ctx: &mut TessContext<'_, '_, R>,
+    mapped_repr_id: u64,
+    current_depth: usize,
+    prefer_upward_z: bool,
+) -> Result<(), GeomError> {
+    if ctx.visiting_reprs.contains(&mapped_repr_id) {
+        return Err(invalid_geom(
+            mapped_repr_id,
+            "IFCSHAPEREPRESENTATION",
+            "cyclic IfcMappedItem representation reference",
+        ));
+    }
+    if let Some(cached) = ctx.proto_cache.get(mapped_repr_id) {
+        let total_depth = current_depth.saturating_add(cached.sub_depth);
+        if total_depth > ctx.config.max_repr_depth {
+            return Err(GeomError::LimitExceeded {
+                kind: "max_repr_depth",
+                actual: total_depth as u64,
+                limit: ctx.config.max_repr_depth as u64,
+            });
+        }
+        return Ok(());
+    }
+
+    ctx.visiting_reprs.push(mapped_repr_id);
+    let built = build_proto_uncached(ctx, mapped_repr_id, current_depth, prefer_upward_z);
+    ctx.visiting_reprs.pop();
+    let entry = built?;
+    ctx.proto_cache.insert(mapped_repr_id, entry);
+    Ok(())
+}
+
+fn build_proto_uncached<R: Read + Seek>(
+    ctx: &mut TessContext<'_, '_, R>,
+    mapped_repr_id: u64,
+    current_depth: usize,
+    prefer_upward_z: bool,
+) -> Result<CachedProto, GeomError> {
+    let mut mesh = TriMesh::new();
+    let mut notes = Vec::new();
+    let mut max_sub_depth = 0_usize;
+
+    eval_repr_into_trimesh(
+        ctx,
+        mapped_repr_id,
+        mapped_repr_id,
+        IDENTITY_MAT4,
+        current_depth,
+        0,
+        prefer_upward_z,
+        &mut max_sub_depth,
+        &mut mesh,
+        &mut notes,
+    )?;
+
+    Ok(CachedProto {
+        mesh,
+        sub_depth: max_sub_depth,
+        notes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_repr_into_trimesh<R: Read + Seek>(
+    ctx: &mut TessContext<'_, '_, R>,
+    source_id: u64,
+    repr_id: u64,
+    xform: [f64; 16],
+    abs_depth: usize,
+    rel_depth: usize,
+    prefer_upward_z: bool,
+    max_sub_depth: &mut usize,
+    out_mesh: &mut TriMesh,
+    notes: &mut Vec<ProtoNote>,
+) -> Result<(), GeomError> {
+    let rec = ctx.reader.read_simple(source_id, repr_id)?;
+    if rec.type_name != "IFCSHAPEREPRESENTATION" {
+        notes.push(ProtoNote {
+            entity_id: rec.id,
+            entity_type: rec.type_name,
+            reason: DiagnosticReason::UnsupportedRepresentation,
+            detail: "mapped representation is not IfcShapeRepresentation".to_owned(),
+        });
+        return Ok(());
+    }
+    if let Some(ident) = opt_string(&rec, 1)?
+        && is_ignored_repr_identifier(ident)
+    {
+        return Ok(());
+    }
+
+    let item_ids = req_entity_ref_list(&rec, 3)?;
+    for item_id in item_ids {
+        let item_rec = ctx.reader.read_simple(rec.id, item_id)?;
+        if item_rec.type_name == "IFCMAPPEDITEM" {
+            let (nested_repr_id, m_item, next_abs) =
+                resolve_mapped_item(ctx, &item_rec, abs_depth)?;
+            let next_rel = rel_depth + 1;
+            let next_xform = mul_mat4(xform, m_item);
+            ensure_proto_cached(ctx, nested_repr_id, next_abs, prefer_upward_z)?;
+            let nested_opt = ctx.proto_cache.get(nested_repr_id).map(|nested| {
+                (
+                    nested.sub_depth,
+                    nested.notes.clone(),
+                    if nested.mesh.is_empty() {
+                        None
+                    } else {
+                        Some(nested.mesh.clone())
+                    },
+                )
+            });
+            if let Some((sub_depth, nested_notes, mesh_opt)) = nested_opt {
+                *max_sub_depth = (*max_sub_depth).max(next_rel + sub_depth);
+                notes.extend(nested_notes);
+                if let Some(mut sub) = mesh_opt {
+                    sub.transform(next_xform);
+                    out_mesh.merge(&sub, ctx.config)?;
+                }
+            }
+        } else {
+            let mut sub = eval_local_item_with_diag(
+                ctx.reader,
+                &item_rec,
+                0,
+                ctx.length_to_meters,
+                ctx.angle_to_radians,
+                ctx.config,
+                prefer_upward_z,
+                notes,
+            )?;
+            if !sub.is_empty() {
+                sub.transform(xform);
+                out_mesh.merge(&sub, ctx.config)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn eval_local_item<R: Read + Seek>(
@@ -994,32 +1768,126 @@ pub(crate) fn eval_local_item<R: Read + Seek>(
     angle_to_radians: f64,
     config: &TessellationConfig,
 ) -> Result<TriMesh, GeomError> {
+    let mut notes = Vec::new();
+    eval_local_item_with_diag(
+        reader,
+        rec,
+        bool_depth,
+        length_to_meters,
+        angle_to_radians,
+        config,
+        false,
+        &mut notes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_local_item_with_diag<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    rec: &EntityRecord,
+    bool_depth: usize,
+    length_to_meters: f64,
+    angle_to_radians: f64,
+    config: &TessellationConfig,
+    prefer_upward_z: bool,
+    notes: &mut Vec<ProtoNote>,
+) -> Result<TriMesh, GeomError> {
     match rec.type_name.as_str() {
         "IFCTRIANGULATEDFACESET" => {
-            tessellate_triangulated_face_set_mesh(reader, rec, length_to_meters, config)
+            let (mesh, normalized) = tessellate_triangulated_face_set_mesh(
+                reader,
+                rec,
+                length_to_meters,
+                config,
+                prefer_upward_z,
+            )?;
+            if normalized {
+                notes.push(ProtoNote {
+                    entity_id: rec.id,
+                    entity_type: rec.type_name.clone(),
+                    reason: DiagnosticReason::WindingNormalized,
+                    detail: "normalized open-shell IfcTriangulatedFaceSet winding".to_owned(),
+                });
+            }
+            Ok(mesh)
         }
         "IFCPOLYGONALFACESET" => {
-            crate::brep::tessellate_polygonal_face_set(reader, rec, length_to_meters, config)
+            let (mesh, normalized) = tessellate_polygonal_face_set_oriented(
+                reader,
+                rec,
+                length_to_meters,
+                config,
+                prefer_upward_z,
+            )?;
+            if normalized {
+                notes.push(ProtoNote {
+                    entity_id: rec.id,
+                    entity_type: rec.type_name.clone(),
+                    reason: DiagnosticReason::WindingNormalized,
+                    detail: "normalized open-shell IfcPolygonalFaceSet winding".to_owned(),
+                });
+            }
+            Ok(mesh)
         }
         "IFCFACETEDBREP" | "IFCFACETEDBREPWITHVOIDS" => {
             crate::brep::tessellate_faceted_brep(reader, rec, length_to_meters, config)
         }
         "IFCFACEBASEDSURFACEMODEL" | "IFCSHELLBASEDSURFACEMODEL" => {
-            crate::brep::tessellate_surface_model(reader, rec, length_to_meters, config)
+            let (mesh, normalized) = tessellate_surface_model_oriented(
+                reader,
+                rec,
+                length_to_meters,
+                config,
+                prefer_upward_z,
+            )?;
+            if normalized {
+                notes.push(ProtoNote {
+                    entity_id: rec.id,
+                    entity_type: rec.type_name.clone(),
+                    reason: DiagnosticReason::WindingNormalized,
+                    detail: format!("normalized open-shell {} winding", rec.type_name),
+                });
+            }
+            Ok(mesh)
         }
-        "IFCEXTRUDEDAREASOLID" => {
-            tessellate_extruded_area_solid_mesh(reader, rec, length_to_meters, config)
-        }
-        "IFCSWEPTDISKSOLID" | "IFCSWEPTDISKSOLIDPOLYGONAL" => {
-            crate::sweep::tessellate_swept_disk_solid(reader, rec, length_to_meters, config)
-        }
-        "IFCREVOLVEDAREASOLID" => crate::sweep::tessellate_revolved_area_solid(
+        "IFCEXTRUDEDAREASOLID" => tessellate_extruded_area_solid_mesh(
             reader,
             rec,
             length_to_meters,
             angle_to_radians,
             config,
+            notes,
         ),
+        "IFCSWEPTDISKSOLID" | "IFCSWEPTDISKSOLIDPOLYGONAL" => {
+            crate::sweep::tessellate_swept_disk_solid(
+                reader,
+                rec,
+                length_to_meters,
+                angle_to_radians,
+                config,
+            )
+        }
+        "IFCREVOLVEDAREASOLID" => {
+            let (mesh, unsupported_prof) = crate::sweep::tessellate_revolved_area_solid(
+                reader,
+                rec,
+                length_to_meters,
+                angle_to_radians,
+                config,
+            )?;
+            if let Some((prof_id, prof_type)) = unsupported_prof {
+                notes.push(ProtoNote {
+                    entity_id: prof_id,
+                    entity_type: prof_type.clone(),
+                    reason: DiagnosticReason::UnsupportedProfile,
+                    detail: format!(
+                        "unsupported revolved profile {prof_type} on #{} ({})",
+                        rec.id, rec.type_name
+                    ),
+                });
+            }
+            Ok(mesh)
+        }
         "IFCBOOLEANRESULT" | "IFCBOOLEANCLIPPINGRESULT" => {
             crate::boolean::tessellate_boolean_result(
                 reader,
@@ -1030,7 +1898,15 @@ pub(crate) fn eval_local_item<R: Read + Seek>(
                 config,
             )
         }
-        _ => Ok(TriMesh::new()),
+        _ => {
+            notes.push(ProtoNote {
+                entity_id: rec.id,
+                entity_type: rec.type_name.clone(),
+                reason: DiagnosticReason::UnsupportedRepresentation,
+                detail: format!("unsupported representation item {}", rec.type_name),
+            });
+            Ok(TriMesh::new())
+        }
     }
 }
 
@@ -1039,7 +1915,8 @@ fn tessellate_triangulated_face_set_mesh<R: Read + Seek>(
     rec: &EntityRecord,
     length_to_meters: f64,
     config: &TessellationConfig,
-) -> Result<TriMesh, GeomError> {
+    prefer_upward_z: bool,
+) -> Result<(TriMesh, bool), GeomError> {
     let coords_id = req_entity_ref(rec, 0)?;
     let verts = read_point_list_3d_m(
         reader,
@@ -1048,7 +1925,7 @@ fn tessellate_triangulated_face_set_mesh<R: Read + Seek>(
         length_to_meters,
         config.max_vertices_per_mesh,
     )?;
-
+    let closed = opt_bool(rec, 2)?;
     let coord_index_list = req_list(rec, 3)?;
     if coord_index_list.len() > config.max_triangles_per_mesh {
         return Err(GeomError::LimitExceeded {
@@ -1085,16 +1962,27 @@ fn tessellate_triangulated_face_set_mesh<R: Read + Seek>(
     }
 
     if tris.is_empty() {
-        return Ok(TriMesh::new());
+        return Ok((TriMesh::new(), false));
     }
-    Ok(TriMesh { verts, tris })
+    let mut mesh = TriMesh { verts, tris };
+    let normalized = if closed == Some(true) {
+        if mesh.is_watertight_closed() && mesh.signed_volume() < 0.0 {
+            mesh.flip_winding();
+        }
+        false
+    } else {
+        orient_open_shell_consistent(&mut mesh, prefer_upward_z)
+    };
+    Ok((mesh, normalized))
 }
 
 fn tessellate_extruded_area_solid_mesh<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     rec: &EntityRecord,
     length_to_meters: f64,
+    angle_to_radians: f64,
     config: &TessellationConfig,
+    notes: &mut Vec<ProtoNote>,
 ) -> Result<TriMesh, GeomError> {
     let profile_id = req_entity_ref(rec, 0)?;
     let pos_id = opt_entity_ref(rec, 1)?;
@@ -1118,7 +2006,14 @@ fn tessellate_extruded_area_solid_mesh<R: Read + Seek>(
         ));
     }
 
-    let profile = read_swept_profile_2d(reader, rec.id, profile_id, length_to_meters, config)?;
+    let profile = read_swept_profile_2d(
+        reader,
+        rec.id,
+        profile_id,
+        length_to_meters,
+        angle_to_radians,
+        config,
+    )?;
     let SweptProfile2D::Triangulated {
         outer,
         holes,
@@ -1127,9 +2022,55 @@ fn tessellate_extruded_area_solid_mesh<R: Read + Seek>(
         smooth_side_walls,
     } = profile
     else {
+        if let SweptProfile2D::Unsupported {
+            entity_id,
+            type_name,
+        } = profile
+        {
+            notes.push(ProtoNote {
+                entity_id,
+                entity_type: type_name.clone(),
+                reason: DiagnosticReason::UnsupportedProfile,
+                detail: format!(
+                    "unsupported extruded profile {type_name} on #{} ({})",
+                    rec.id, rec.type_name
+                ),
+            });
+        }
         return Ok(TriMesh::new());
     };
 
+    let solid_pos = match pos_id {
+        Some(id) => read_axis2_placement_3d(reader, rec.id, id, length_to_meters)?,
+        None => IDENTITY_MAT4,
+    };
+    let depth_m = depth_raw * length_to_meters;
+    let ext = [dir[0] * depth_m, dir[1] * depth_m, dir[2] * depth_m];
+    build_extruded_prism_mesh(
+        &outer,
+        &holes,
+        &cap_verts,
+        &cap_tris,
+        smooth_side_walls,
+        0.0,
+        ext,
+        solid_pos,
+        config,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_extruded_prism_mesh(
+    outer: &[[f64; 2]],
+    holes: &[Vec<[f64; 2]>],
+    cap_verts: &[[f64; 2]],
+    cap_tris: &[[usize; 3]],
+    smooth_side_walls: bool,
+    base_z: f64,
+    ext: [f64; 3],
+    solid_pos: [f64; 16],
+    config: &TessellationConfig,
+) -> Result<TriMesh, GeomError> {
     let n_cap = cap_verts.len();
     let total_boundary: usize = outer.len() + holes.iter().map(Vec::len).sum::<usize>();
     let side_verts = if smooth_side_walls {
@@ -1155,26 +2096,18 @@ fn tessellate_extruded_area_solid_mesh<R: Read + Seek>(
         });
     }
 
-    let solid_pos = match pos_id {
-        Some(id) => read_axis2_placement_3d(reader, rec.id, id, length_to_meters)?,
-        None => IDENTITY_MAT4,
-    };
-    let flip = dir[2] < 0.0;
-
-    let depth_m = depth_raw * length_to_meters;
-    let ext = [dir[0] * depth_m, dir[1] * depth_m, dir[2] * depth_m];
-
+    let flip = ext[2] < 0.0;
     let mut verts = Vec::with_capacity(total_verts);
     let mut tris = Vec::with_capacity(total_tris);
 
-    for &[x, y] in &cap_verts {
-        verts.push([x, y, 0.0]);
+    for &[x, y] in cap_verts {
+        verts.push([x, y, base_z]);
     }
-    for &[x, y] in &cap_verts {
-        verts.push([x + ext[0], y + ext[1], ext[2]]);
+    for &[x, y] in cap_verts {
+        verts.push([x + ext[0], y + ext[1], base_z + ext[2]]);
     }
 
-    for &[a, b, c] in &cap_tris {
+    for &[a, b, c] in cap_tris {
         let a = a as u32;
         let b = b as u32;
         let c = c as u32;
@@ -1188,8 +2121,8 @@ fn tessellate_extruded_area_solid_mesh<R: Read + Seek>(
     }
 
     let mut rings: Vec<&[[f64; 2]]> = Vec::with_capacity(1 + holes.len());
-    rings.push(&outer);
-    for h in &holes {
+    rings.push(outer);
+    for h in holes {
         rings.push(h);
     }
 
@@ -1198,11 +2131,11 @@ fn tessellate_extruded_area_solid_mesh<R: Read + Seek>(
         if smooth_side_walls {
             let side_bot = verts.len() as u32;
             for &[x, y] in ring {
-                verts.push([x, y, 0.0]);
+                verts.push([x, y, base_z]);
             }
             let side_top = verts.len() as u32;
             for &[x, y] in ring {
-                verts.push([x + ext[0], y + ext[1], ext[2]]);
+                verts.push([x + ext[0], y + ext[1], base_z + ext[2]]);
             }
             for i in 0..n {
                 let j = (i + 1) % n;
@@ -1218,10 +2151,10 @@ fn tessellate_extruded_area_solid_mesh<R: Read + Seek>(
                 let [xi, yi] = ring[i];
                 let [xj, yj] = ring[j];
                 let base = verts.len() as u32;
-                verts.push([xi, yi, 0.0]);
-                verts.push([xj, yj, 0.0]);
-                verts.push([xj + ext[0], yj + ext[1], ext[2]]);
-                verts.push([xi + ext[0], yi + ext[1], ext[2]]);
+                verts.push([xi, yi, base_z]);
+                verts.push([xj, yj, base_z]);
+                verts.push([xj + ext[0], yj + ext[1], base_z + ext[2]]);
+                verts.push([xi + ext[0], yi + ext[1], base_z + ext[2]]);
                 push_side_quad(&mut tris, base, base + 1, base + 2, base + 3, flip);
             }
         }
@@ -1232,6 +2165,387 @@ fn tessellate_extruded_area_solid_mesh<R: Read + Seek>(
     Ok(mesh)
 }
 
+fn tessellate_box_proxy_representation<R: Read + Seek>(
+    ctx: &mut TessContext<'_, '_, R>,
+    repr_id: u64,
+) -> Result<TriMesh, GeomError> {
+    let rec = ctx.reader.read_simple(0, repr_id)?;
+    let item_ids = req_entity_ref_list(&rec, 3)?;
+    let mut mesh = TriMesh::new();
+    for item_id in item_ids {
+        let item_rec = ctx.reader.read_simple(rec.id, item_id)?;
+        if item_rec.type_name == "IFCBOUNDINGBOX" {
+            let (min_p, max_p) =
+                read_bounding_box(ctx.reader, rec.id, item_rec.id, ctx.length_to_meters)?;
+            let box_mesh = build_axis_box_mesh(min_p, max_p);
+            mesh.merge(&box_mesh, ctx.config)?;
+        }
+    }
+    Ok(mesh)
+}
+
+fn extrude_axis_wall_representation<R: Read + Seek>(
+    ctx: &mut TessContext<'_, '_, R>,
+    wall_id: u64,
+    repr_id: u64,
+) -> Result<TriMesh, GeomError> {
+    let (thickness_m, center_offset_m, height_m) =
+        resolve_axis_wall_dims(ctx.reader, ctx.inverse, wall_id, ctx.length_to_meters)?;
+    let repr_rec = ctx.reader.read_simple(wall_id, repr_id)?;
+    let item_ids = req_entity_ref_list(&repr_rec, 3)?;
+    let mut mesh = TriMesh::new();
+    for item_id in item_ids {
+        let item_rec = ctx.reader.read_simple(repr_rec.id, item_id)?;
+        if item_rec.type_name == "IFCMAPPEDITEM" {
+            continue;
+        }
+        let Ok((segs, _)) = read_curve_segments_3d(
+            ctx.reader,
+            repr_rec.id,
+            item_id,
+            ctx.length_to_meters,
+            ctx.angle_to_radians,
+            ctx.config.circle_segments,
+            ctx.config.max_vertices_per_mesh,
+        ) else {
+            continue;
+        };
+        let mut pts_3d: Vec<[f64; 3]> = Vec::with_capacity(segs.len() + 1);
+        for seg in &segs {
+            if pts_3d.last().is_none_or(|&prev| dist3(prev, seg.p0) > 1e-9) {
+                pts_3d.push(seg.p0);
+            }
+            if pts_3d.last().is_none_or(|&prev| dist3(prev, seg.p1) > 1e-9) {
+                pts_3d.push(seg.p1);
+            }
+        }
+        if pts_3d.len() < 2 {
+            continue;
+        }
+        let sub = build_wall_prism_from_polyline(
+            &pts_3d,
+            thickness_m,
+            center_offset_m,
+            height_m,
+            wall_id,
+            ctx.config,
+        )?;
+        mesh.merge(&sub, ctx.config)?;
+    }
+    Ok(mesh)
+}
+
+fn build_wall_prism_from_polyline(
+    pts_3d: &[[f64; 3]],
+    thickness_m: f64,
+    center_offset_m: f64,
+    height_m: f64,
+    wall_id: u64,
+    config: &TessellationConfig,
+) -> Result<TriMesh, GeomError> {
+    let base_z = pts_3d[0][2];
+    let pts_2d: Vec<[f64; 2]> = pts_3d.iter().map(|p| [p[0], p[1]]).collect();
+    let hw = 0.5 * thickness_m;
+
+    let mut seg_normals: Vec<[f64; 2]> = Vec::with_capacity(pts_2d.len().saturating_sub(1));
+    for w in pts_2d.windows(2) {
+        let dx = w[1][0] - w[0][0];
+        let dy = w[1][1] - w[0][1];
+        let len = dx.hypot(dy);
+        if len > 1e-12 {
+            seg_normals.push([-dy / len, dx / len]);
+        }
+    }
+    if seg_normals.is_empty() {
+        return Ok(TriMesh::new());
+    }
+
+    let m = pts_2d.len();
+    let mut left_pts = Vec::with_capacity(m);
+    let mut right_pts = Vec::with_capacity(m);
+    for i in 0..m {
+        let p = pts_2d[i];
+        let (off_l, off_r) = if i == 0 {
+            let n = seg_normals[0];
+            let l = [n[0] * (center_offset_m + hw), n[1] * (center_offset_m + hw)];
+            let r = [n[0] * (center_offset_m - hw), n[1] * (center_offset_m - hw)];
+            (l, r)
+        } else if i + 1 >= m {
+            let n = seg_normals[seg_normals.len() - 1];
+            let l = [n[0] * (center_offset_m + hw), n[1] * (center_offset_m + hw)];
+            let r = [n[0] * (center_offset_m - hw), n[1] * (center_offset_m - hw)];
+            (l, r)
+        } else {
+            let n0 = seg_normals[(i - 1).min(seg_normals.len() - 1)];
+            let n1 = seg_normals[i.min(seg_normals.len() - 1)];
+            let sx = n0[0] + n1[0];
+            let sy = n0[1] + n1[1];
+            let slen = sx.hypot(sy);
+            if slen > 1e-6 {
+                let na = [sx / slen, sy / slen];
+                let denom = (na[0] * n1[0] + na[1] * n1[1]).max(0.25);
+                let l_scale = (center_offset_m + hw) / denom;
+                let r_scale = (center_offset_m - hw) / denom;
+                (
+                    [na[0] * l_scale, na[1] * l_scale],
+                    [na[0] * r_scale, na[1] * r_scale],
+                )
+            } else {
+                let l = [
+                    n1[0] * (center_offset_m + hw),
+                    n1[1] * (center_offset_m + hw),
+                ];
+                let r = [
+                    n1[0] * (center_offset_m - hw),
+                    n1[1] * (center_offset_m - hw),
+                ];
+                (l, r)
+            }
+        };
+        left_pts.push([p[0] + off_l[0], p[1] + off_l[1]]);
+        right_pts.push([p[0] + off_r[0], p[1] + off_r[1]]);
+    }
+
+    let mut ring = Vec::with_capacity(2 * m);
+    ring.extend_from_slice(&right_pts);
+    ring.extend(left_pts.iter().rev().copied());
+
+    if let Ok((outer, cap_tris)) = normalize_and_triangulate_polygon(&ring, wall_id, "IFCWALL") {
+        return build_extruded_prism_mesh(
+            &outer,
+            &[],
+            &outer,
+            &cap_tris,
+            false,
+            base_z,
+            [0.0, 0.0, height_m],
+            IDENTITY_MAT4,
+            config,
+        );
+    }
+
+    // Fallback for self-intersecting U-bend polylines: extrude individual segments.
+    let mut mesh = TriMesh::new();
+    for w in pts_2d.windows(2) {
+        let dx = w[1][0] - w[0][0];
+        let dy = w[1][1] - w[0][1];
+        let len = dx.hypot(dy);
+        if len <= 1e-9 {
+            continue;
+        }
+        let n = [-dy / len, dx / len];
+        let l_off = [n[0] * (center_offset_m + hw), n[1] * (center_offset_m + hw)];
+        let r_off = [n[0] * (center_offset_m - hw), n[1] * (center_offset_m - hw)];
+        let seg_ring = [
+            [w[0][0] + r_off[0], w[0][1] + r_off[1]],
+            [w[1][0] + r_off[0], w[1][1] + r_off[1]],
+            [w[1][0] + l_off[0], w[1][1] + l_off[1]],
+            [w[0][0] + l_off[0], w[0][1] + l_off[1]],
+        ];
+        if let Ok((outer, cap_tris)) =
+            normalize_and_triangulate_polygon(&seg_ring, wall_id, "IFCWALL")
+        {
+            let sub = build_extruded_prism_mesh(
+                &outer,
+                &[],
+                &outer,
+                &cap_tris,
+                false,
+                base_z,
+                [0.0, 0.0, height_m],
+                IDENTITY_MAT4,
+                config,
+            )?;
+            mesh.merge(&sub, config)?;
+        }
+    }
+    Ok(mesh)
+}
+
+fn resolve_axis_wall_dims<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    inverse: &InverseGraph,
+    wall_id: u64,
+    length_to_meters: f64,
+) -> Result<(f64, f64, f64), GeomError> {
+    let mut thickness_m = DEFAULT_AXIS_WALL_THICKNESS_M;
+    let mut center_offset_m = 0.0_f64;
+    let mut height_m = DEFAULT_AXIS_WALL_HEIGHT_M;
+
+    let index = reader.index;
+    let Ok(wall_slot) = index.ids().binary_search(&wall_id) else {
+        return Ok((thickness_m, center_offset_m, height_m));
+    };
+
+    let mut type_ids: Vec<u64> = Vec::new();
+    let mut found_mat = false;
+
+    for &ref_slot in inverse.referrers(wall_slot) {
+        let Some(span) = index.at(ref_slot as usize) else {
+            continue;
+        };
+        if index.type_name(span.type_id) == Some(COMPLEX_TYPE_NAME) {
+            continue;
+        }
+        let rec = reader.read_simple_span(span)?;
+        match rec.type_name.as_str() {
+            "IFCRELASSOCIATESMATERIAL" => {
+                if let Ok(objs) = req_entity_ref_list(&rec, 4)
+                    && objs.contains(&wall_id)
+                    && let Ok(mat_id) = req_entity_ref(&rec, 5)
+                    && let Some((t, off)) =
+                        read_material_layer_thickness(reader, rec.id, mat_id, length_to_meters)?
+                {
+                    thickness_m = t;
+                    center_offset_m = off;
+                    found_mat = true;
+                }
+            }
+            "IFCRELDEFINESBYTYPE" => {
+                if let Ok(objs) = req_entity_ref_list(&rec, 4)
+                    && objs.contains(&wall_id)
+                    && let Ok(type_id) = req_entity_ref(&rec, 5)
+                {
+                    type_ids.push(type_id);
+                }
+            }
+            "IFCRELDEFINESBYPROPERTIES" => {
+                if let Ok(objs) = req_entity_ref_list(&rec, 4)
+                    && objs.contains(&wall_id)
+                    && let Ok(prop_id) = req_entity_ref(&rec, 5)
+                    && let Some(h) =
+                        read_wall_height_quantity(reader, rec.id, prop_id, length_to_meters)?
+                {
+                    height_m = h;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !found_mat {
+        for type_id in type_ids {
+            if let Ok(type_slot) = index.ids().binary_search(&type_id) {
+                for &ref_slot in inverse.referrers(type_slot) {
+                    let Some(span) = index.at(ref_slot as usize) else {
+                        continue;
+                    };
+                    if index.type_name(span.type_id) == Some(COMPLEX_TYPE_NAME) {
+                        continue;
+                    }
+                    let rec = reader.read_simple_span(span)?;
+                    if rec.type_name == "IFCRELASSOCIATESMATERIAL"
+                        && let Ok(objs) = req_entity_ref_list(&rec, 4)
+                        && objs.contains(&type_id)
+                        && let Ok(mat_id) = req_entity_ref(&rec, 5)
+                        && let Some((t, off)) =
+                            read_material_layer_thickness(reader, rec.id, mat_id, length_to_meters)?
+                    {
+                        thickness_m = t;
+                        center_offset_m = off;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((thickness_m, center_offset_m, height_m))
+}
+
+fn read_material_layer_thickness<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    source_id: u64,
+    mat_id: u64,
+    length_to_meters: f64,
+) -> Result<Option<(f64, f64)>, GeomError> {
+    let rec = reader.read_simple(source_id, mat_id)?;
+    match rec.type_name.as_str() {
+        "IFCMATERIALLAYERSETUSAGE" => {
+            let set_id = req_entity_ref(&rec, 0)?;
+            let total_t = read_layer_set_thickness(reader, rec.id, set_id, length_to_meters)?;
+            let Some(t) = total_t else {
+                return Ok(None);
+            };
+            let sense_sign = match rec.args.get(2) {
+                Some(StepValue::Enum(s)) if s == "NEGATIVE" => -1.0,
+                _ => 1.0,
+            };
+            let center_off = match opt_real(&rec, 3)? {
+                Some(off_raw) if off_raw.is_finite() => {
+                    off_raw * length_to_meters + sense_sign * 0.5 * t
+                }
+                _ => 0.0,
+            };
+            Ok(Some((t, center_off)))
+        }
+        "IFCMATERIALLAYERSET" => {
+            let total_t = read_layer_set_thickness(reader, source_id, mat_id, length_to_meters)?;
+            Ok(total_t.map(|t| (t, 0.0)))
+        }
+        "IFCMATERIALLAYER" => {
+            let t = req_real(&rec, 1)? * length_to_meters;
+            if t.is_finite() && t > 1e-6 {
+                Ok(Some((t, 0.0)))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn read_layer_set_thickness<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    source_id: u64,
+    set_id: u64,
+    length_to_meters: f64,
+) -> Result<Option<f64>, GeomError> {
+    let rec = reader.read_simple(source_id, set_id)?;
+    if rec.type_name != "IFCMATERIALLAYERSET" {
+        return Ok(None);
+    }
+    let layer_ids = req_entity_ref_list(&rec, 0)?;
+    let mut sum = 0.0_f64;
+    for layer_id in layer_ids {
+        let l_rec = reader.read_simple(rec.id, layer_id)?;
+        if l_rec.type_name == "IFCMATERIALLAYER"
+            && let Some(t_raw) = opt_real(&l_rec, 1)?
+            && t_raw.is_finite()
+            && t_raw > 0.0
+        {
+            sum += t_raw * length_to_meters;
+        }
+    }
+    if sum > 1e-6 { Ok(Some(sum)) } else { Ok(None) }
+}
+
+fn read_wall_height_quantity<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    source_id: u64,
+    prop_id: u64,
+    length_to_meters: f64,
+) -> Result<Option<f64>, GeomError> {
+    let rec = reader.read_simple(source_id, prop_id)?;
+    if rec.type_name != "IFCELEMENTQUANTITY" {
+        return Ok(None);
+    }
+    let q_ids = req_entity_ref_list(&rec, 5)?;
+    for q_id in q_ids {
+        let q_rec = reader.read_simple(rec.id, q_id)?;
+        if q_rec.type_name == "IFCQUANTITYLENGTH"
+            && let Some(name) = opt_string(&q_rec, 0)?
+            && (name.eq_ignore_ascii_case("Height") || name.eq_ignore_ascii_case("NominalHeight"))
+            && let Some(val) = opt_real(&q_rec, 3)?
+            && val.is_finite()
+            && val > 1e-6
+        {
+            return Ok(Some(val * length_to_meters));
+        }
+    }
+    Ok(None)
+}
+
 #[inline]
 fn push_side_quad(tris: &mut Vec<[u32; 3]>, bi: u32, bj: u32, tj: u32, ti: u32, flip: bool) {
     if flip {
@@ -1240,6 +2554,28 @@ fn push_side_quad(tris: &mut Vec<[u32; 3]>, bi: u32, bj: u32, tj: u32, ti: u32, 
     } else {
         tris.push([bi, bj, tj]);
         tris.push([bi, tj, ti]);
+    }
+}
+
+fn append_transformed_mesh_with_normals(
+    mesh: &TriMesh,
+    xform: [f64; 16],
+    config: &TessellationConfig,
+    out: &mut ElementGeomBuilder,
+) -> Result<(), GeomError> {
+    if mesh.is_empty() {
+        return Ok(());
+    }
+    let transformed_verts: Vec<[f64; 3]> = mesh
+        .verts
+        .iter()
+        .map(|&v| transform_point3(xform, v))
+        .collect();
+    if det3_mat4(xform) < 0.0 {
+        let flipped_tris: Vec<[u32; 3]> = mesh.tris.iter().map(|&[a, b, c]| [a, c, b]).collect();
+        append_chunk_with_normals(&transformed_verts, &flipped_tris, config, out)
+    } else {
+        append_chunk_with_normals(&transformed_verts, &mesh.tris, config, out)
     }
 }
 
@@ -1300,6 +2636,7 @@ fn append_chunk_with_normals(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::io::Cursor;
 
     use ifcr_schema::build_placement_table_bytes;
@@ -1309,9 +2646,15 @@ mod tests {
     use numr::runtime::cpu::{CpuDevice, CpuRuntime};
     use numr::tensor::Tensor;
 
-    use super::{HostMeshChunk, MeshBuffer, tessellate_products_bytes, tessellate_products_reader};
+    use super::{
+        HostMeshChunk, MeshBuffer, tessellate_products_bytes, tessellate_products_instanced_bytes,
+        tessellate_products_instanced_reader, tessellate_products_reader,
+        tessellate_products_with_report_bytes,
+    };
     use crate::config::TessellationConfig;
+    use crate::diagnostics::DiagnosticReason;
     use crate::error::GeomError;
+    use crate::step_io::{cross3, dot3};
     use crate::transforms::{eval_product_matrices, eval_world_matrices_shifted};
 
     fn wrap_step(data: &str) -> Vec<u8> {
@@ -1709,6 +3052,403 @@ mod tests {
         assert!((p32[1] - 0.00025).abs() < 1e-6);
         assert!((p32[3] - 0.00125).abs() < 1e-6);
         assert!((p32[7] - 0.00125).abs() < 1e-6);
+
+        Ok(())
+    }
+
+    fn chunk_signed_volume(positions: &[f32], indices: &[i32]) -> f64 {
+        let mut vol6 = 0.0_f64;
+        for tri in indices.as_chunks::<3>().0 {
+            let p = |idx: i32| -> [f64; 3] {
+                let i = idx as usize * 3;
+                [
+                    f64::from(positions[i]),
+                    f64::from(positions[i + 1]),
+                    f64::from(positions[i + 2]),
+                ]
+            };
+            vol6 += dot3(p(tri[0]), cross3(p(tri[1]), p(tri[2])));
+        }
+        vol6 / 6.0
+    }
+
+    #[test]
+    fn ten_thousand_mapped_item_instances_share_single_prototype()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut data = String::with_capacity(2 * 1024 * 1024);
+        let _ = writeln!(
+            data,
+            "#1 = IFCPROJECT('0000000000000000000001', $, 'Bolts', $, $, $, $, (#10), #2);"
+        );
+        let _ = writeln!(data, "#2 = IFCUNITASSIGNMENT((#3));");
+        let _ = writeln!(data, "#3 = IFCSIUNIT(*, .LENGTHUNIT., $, .METRE.);");
+        let _ = writeln!(
+            data,
+            "#10 = IFCGEOMETRICREPRESENTATIONCONTEXT($, 'Model', 3, 1.0E-5, $, $);"
+        );
+        let _ = writeln!(data, "#11 = IFCDIRECTION((0., 0., 1.));");
+        let _ = writeln!(data, "#12 = IFCCIRCLEPROFILEDEF(.AREA., 'Bolt', $, 0.012);");
+        let _ = writeln!(data, "#13 = IFCEXTRUDEDAREASOLID(#12, $, #11, 0.06);");
+        let _ = writeln!(
+            data,
+            "#14 = IFCSHAPEREPRESENTATION(#10, 'Body', 'SweptSolid', (#13));"
+        );
+        let _ = writeln!(data, "#15 = IFCCARTESIANPOINT((0., 0., 0.));");
+        let _ = writeln!(data, "#16 = IFCAXIS2PLACEMENT3D(#15, $, $);");
+        let _ = writeln!(data, "#17 = IFCREPRESENTATIONMAP(#16, #14);");
+
+        const COUNT: usize = 10_000;
+        let mut eid = 100_u64;
+        for i in 0..COUNT {
+            let x = (i % 100) as f64 * 0.5;
+            let y = (i / 100) as f64 * 0.5;
+            let pt_id = eid;
+            let tf_id = eid + 1;
+            let mi_id = eid + 2;
+            let sr_id = eid + 3;
+            let pds_id = eid + 4;
+            let prod_id = eid + 5;
+            eid += 6;
+            let _ = writeln!(data, "#{pt_id} = IFCCARTESIANPOINT(({x:.3}, {y:.3}, 1.5));");
+            let _ = writeln!(
+                data,
+                "#{tf_id} = IFCCARTESIANTRANSFORMATIONOPERATOR3D($, $, #{pt_id}, 1., $);"
+            );
+            let _ = writeln!(data, "#{mi_id} = IFCMAPPEDITEM(#17, #{tf_id});");
+            let _ = writeln!(
+                data,
+                "#{sr_id} = IFCSHAPEREPRESENTATION(#10, 'Body', 'MappedRepresentation', (#{mi_id}));"
+            );
+            let _ = writeln!(
+                data,
+                "#{pds_id} = IFCPRODUCTDEFINITIONSHAPE($, $, (#{sr_id}));"
+            );
+            let _ = writeln!(
+                data,
+                "#{prod_id} = IFCMECHANICALFASTENER('0000000000000000{prod_id:06}', $, 'Bolt', $, $, $, #{pds_id}, $, $, $);"
+            );
+        }
+
+        let step = wrap_step(&data);
+        let limits = ScanLimits::default();
+        let index = index_bytes(&step, &limits)?;
+        let inverse = build_inverse_graph(&step, &index, &limits)?;
+        let placements = build_placement_table_bytes(&step, &index, &limits)?;
+        let config = TessellationConfig {
+            circle_segments: 12,
+            ..TessellationConfig::default()
+        };
+
+        let scene = tessellate_products_instanced_bytes(
+            &step,
+            &index,
+            &inverse,
+            &placements,
+            &config,
+            &limits,
+        )?;
+        let scene_r = tessellate_products_instanced_reader(
+            &mut Cursor::new(&step),
+            &index,
+            &inverse,
+            &placements,
+            &config,
+            &limits,
+        )?;
+        assert_eq!(scene, scene_r);
+
+        assert_eq!(scene.protos.len(), 1);
+        assert_eq!(scene.protos[0].proto_id, 14);
+        assert!(!scene.protos[0].mesh.is_empty());
+        assert_eq!(scene.instances.len(), COUNT);
+        assert!(scene.unique_meshes.is_empty());
+        assert_eq!(scene.diagnostics.total_products, COUNT);
+        assert_eq!(scene.diagnostics.tessellated_count, COUNT);
+        assert_eq!(scene.diagnostics.instanced_count, COUNT);
+        assert_eq!(scene.diagnostics.skipped_count, 0);
+        assert!(scene.diagnostics.entries.is_empty());
+
+        // Verify first and last instance transforms.
+        assert!((scene.instances[0].world_transform[12] - 0.0).abs() < 1e-9);
+        assert!((scene.instances[0].world_transform[13] - 0.0).abs() < 1e-9);
+        assert!((scene.instances[0].world_transform[14] - 1.5).abs() < 1e-9);
+
+        let last = &scene.instances[COUNT - 1];
+        assert!((last.world_transform[12] - 49.5).abs() < 1e-9);
+        assert!((last.world_transform[13] - 49.5).abs() < 1e-9);
+        assert!((last.world_transform[14] - 1.5).abs() < 1e-9);
+
+        Ok(())
+    }
+
+    #[test]
+    fn import_diagnostic_report_captures_unsupported_entities_with_zero_silent_drops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let step = wrap_step(concat!(
+            "#1 = IFCPROJECT('0000000000000000000001', $, 'Diag', $, $, $, $, (#10), #2);\n",
+            "#2 = IFCUNITASSIGNMENT((#3));\n",
+            "#3 = IFCSIUNIT(*, .LENGTHUNIT., $, .METRE.);\n",
+            "#10 = IFCGEOMETRICREPRESENTATIONCONTEXT($, 'Model', 3, 1.0E-5, $, $);\n",
+            "#11 = IFCDIRECTION((0., 0., 1.));\n",
+            // #24: valid wall
+            "#20 = IFCRECTANGLEPROFILEDEF(.AREA., $, $, 2., 0.3);\n",
+            "#21 = IFCEXTRUDEDAREASOLID(#20, $, #11, 3.);\n",
+            "#22 = IFCSHAPEREPRESENTATION(#10, 'Body', 'SweptSolid', (#21));\n",
+            "#23 = IFCPRODUCTDEFINITIONSHAPE($, $, (#22));\n",
+            "#24 = IFCWALL('0000000000000000000024', $, 'ValidWall', $, $, $, #23, $);\n",
+            // #34: unsupported profile (IfcCShapeProfileDef)
+            "#30 = IFCCSHAPEPROFILEDEF(.AREA., 'C100', $, 0.1, 0.05, 0.005, 0.015, $);\n",
+            "#31 = IFCEXTRUDEDAREASOLID(#30, $, #11, 2.0);\n",
+            "#32 = IFCSHAPEREPRESENTATION(#10, 'Body', 'SweptSolid', (#31));\n",
+            "#33 = IFCPRODUCTDEFINITIONSHAPE($, $, (#32));\n",
+            "#34 = IFCBEAM('0000000000000000000034', $, 'BadProfileBeam', $, $, $, #33, $, $);\n",
+            // #44: unsupported representation item (IfcSphere)
+            "#40 = IFCCARTESIANPOINT((0., 0., 0.));\n",
+            "#41 = IFCAXIS2PLACEMENT3D(#40, $, $);\n",
+            "#42 = IFCSPHERE(#41, 1.0);\n",
+            "#43 = IFCSHAPEREPRESENTATION(#10, 'Body', 'CSG', (#42));\n",
+            "#44 = IFCPRODUCTDEFINITIONSHAPE($, $, (#43));\n",
+            "#45 = IFCBUILDINGELEMENTPROXY('0000000000000000000045', $, 'SphereProxy', $, $, $, #44, $, $);\n",
+            // #54: FootPrint-only representation (no Body)
+            "#50 = IFCCARTESIANPOINT((0., 0.));\n",
+            "#51 = IFCCARTESIANPOINT((1., 0.));\n",
+            "#52 = IFCPOLYLINE((#50, #51));\n",
+            "#53 = IFCSHAPEREPRESENTATION(#10, 'FootPrint', 'Curve2D', (#52));\n",
+            "#54 = IFCPRODUCTDEFINITIONSHAPE($, $, (#53));\n",
+            "#55 = IFCSLAB('0000000000000000000055', $, 'FootprintOnly', $, $, $, #54, $);\n",
+            // #64: Empty triangulated face set (0 triangles)
+            "#60 = IFCCARTESIANPOINTLIST3D(((0., 0., 0.), (1., 0., 0.), (0., 1., 0.)));\n",
+            "#61 = IFCTRIANGULATEDFACESET(#60, $, .F., (), $);\n",
+            "#62 = IFCSHAPEREPRESENTATION(#10, 'Body', 'Tessellation', (#61));\n",
+            "#63 = IFCPRODUCTDEFINITIONSHAPE($, $, (#62));\n",
+            "#64 = IFCPLATE('0000000000000000000064', $, 'EmptyPlate', $, $, $, #63, $, $);\n",
+        ));
+
+        let limits = ScanLimits::default();
+        let index = index_bytes(&step, &limits)?;
+        let inverse = build_inverse_graph(&step, &index, &limits)?;
+        let placements = build_placement_table_bytes(&step, &index, &limits)?;
+        let config = TessellationConfig::default();
+
+        let (chunk, report) = tessellate_products_with_report_bytes(
+            &step,
+            &index,
+            &inverse,
+            &placements,
+            &config,
+            &limits,
+        )?;
+
+        assert_eq!(chunk.element_ids, vec![24]);
+        assert_eq!(report.total_products, 5);
+        assert_eq!(report.tessellated_count, 1);
+        assert_eq!(report.skipped_count, 4);
+        assert_eq!(report.instanced_count, 0);
+        assert_eq!(report.entries.len(), 4);
+
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.entity_id == 30 && e.reason == DiagnosticReason::UnsupportedProfile)
+        );
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.entity_id == 42
+                    && e.reason == DiagnosticReason::UnsupportedRepresentation)
+        );
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.entity_id == 55
+                    && e.reason == DiagnosticReason::UnsupportedRepresentation)
+        );
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.entity_id == 64 && e.reason == DiagnosticReason::EmptyGeometry)
+        );
+
+        let summary = report.to_copyable_summary();
+        assert!(summary.contains("total_products: 5"));
+        assert!(summary.contains("tessellated_count: 1"));
+        assert!(summary.contains("skipped_count: 4"));
+        assert!(summary.contains("IFCCSHAPEPROFILEDEF"));
+        assert!(summary.contains("IFCSPHERE"));
+        assert!(summary.contains("IFCSLAB"));
+        assert!(summary.contains("IFCPLATE"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_void_openings_subtract_door_and_report_missing_openings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Wall 6m x 0.3m x 3m (V = 5.4 m^3), Door Opening 1.0m x 0.3m x 2.0m (V = 0.6 m^3).
+        // Subtracted wall volume = 4.8 m^3.
+        let step = wrap_step(concat!(
+            "#1 = IFCPROJECT('0000000000000000000001', $, 'Openings', $, $, $, $, (#10), #2);\n",
+            "#2 = IFCUNITASSIGNMENT((#3));\n",
+            "#3 = IFCSIUNIT(*, .LENGTHUNIT., $, .METRE.);\n",
+            "#10 = IFCGEOMETRICREPRESENTATIONCONTEXT($, 'Model', 3, 1.0E-5, $, $);\n",
+            "#11 = IFCDIRECTION((0., 0., 1.));\n",
+            // Wall placement at (10, 0, 0)
+            "#12 = IFCCARTESIANPOINT((10., 0., 0.));\n",
+            "#13 = IFCAXIS2PLACEMENT3D(#12, $, $);\n",
+            "#14 = IFCLOCALPLACEMENT($, #13);\n",
+            "#20 = IFCRECTANGLEPROFILEDEF(.AREA., $, $, 6.0, 0.3);\n",
+            "#21 = IFCEXTRUDEDAREASOLID(#20, $, #11, 3.0);\n",
+            "#22 = IFCSHAPEREPRESENTATION(#10, 'Body', 'SweptSolid', (#21));\n",
+            "#23 = IFCPRODUCTDEFINITIONSHAPE($, $, (#22));\n",
+            "#24 = IFCWALL('0000000000000000000024', $, 'HostWall', $, $, #14, #23, $);\n",
+            // Opening placement relative to wall at (-1.0, 0.0, 0.0)
+            "#30 = IFCCARTESIANPOINT((-1.0, 0.0, 0.0));\n",
+            "#31 = IFCAXIS2PLACEMENT3D(#30, $, $);\n",
+            "#32 = IFCLOCALPLACEMENT(#14, #31);\n",
+            "#33 = IFCRECTANGLEPROFILEDEF(.AREA., $, $, 1.0, 0.3);\n",
+            "#34 = IFCEXTRUDEDAREASOLID(#33, $, #11, 2.0);\n",
+            "#35 = IFCSHAPEREPRESENTATION(#10, 'Body', 'SweptSolid', (#34));\n",
+            "#36 = IFCPRODUCTDEFINITIONSHAPE($, $, (#35));\n",
+            "#37 = IFCOPENINGELEMENT('0000000000000000000037', $, 'DoorOpening', $, $, #32, #36, $, $);\n",
+            "#38 = IFCRELVOIDSELEMENT('0000000000000000000038', $, $, $, #24, #37);\n",
+            // Second void relation referencing an opening without geometry -> MissingHostOpening
+            "#39 = IFCOPENINGELEMENT('0000000000000000000039', $, 'NoShapeOpening', $, $, #32, $, $, $);\n",
+            "#40 = IFCRELVOIDSELEMENT('0000000000000000000040', $, $, $, #24, #39);\n",
+        ));
+
+        let limits = ScanLimits::default();
+        let idx = index_bytes(&step, &limits)?;
+        let inv = build_inverse_graph(&step, &idx, &limits)?;
+        let pl = build_placement_table_bytes(&step, &idx, &limits)?;
+
+        // Default config preserves opening element and does NOT subtract.
+        let default_chunk = tessellate_products_bytes(
+            &step,
+            &idx,
+            &inv,
+            &pl,
+            &TessellationConfig::default(),
+            &limits,
+        )?;
+        assert_eq!(default_chunk.element_ids, vec![24, 37]);
+
+        // Opt-in void subtraction + skip_opening_elements.
+        let cfg = TessellationConfig {
+            apply_void_openings: true,
+            skip_opening_elements: true,
+            ..TessellationConfig::default()
+        };
+        let (chunk, report) =
+            tessellate_products_with_report_bytes(&step, &idx, &inv, &pl, &cfg, &limits)?;
+        assert_eq!(chunk.element_ids, vec![24]);
+        let vol = chunk_signed_volume(&chunk.positions_f32, &chunk.indices_i32);
+        assert!((vol - 4.8).abs() < 1e-3, "voided wall vol={vol}");
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.entity_id == 24 && e.reason == DiagnosticReason::MissingHostOpening)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn axis_only_wall_fallback_extrudes_layer_and_default_prisms()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let step = wrap_step(concat!(
+            "#1 = IFCPROJECT('0000000000000000000001', $, 'AxisWalls', $, $, $, $, (#10), #2);\n",
+            "#2 = IFCUNITASSIGNMENT((#3));\n",
+            "#3 = IFCSIUNIT(*, .LENGTHUNIT., $, .METRE.);\n",
+            "#10 = IFCGEOMETRICREPRESENTATIONCONTEXT($, 'Model', 3, 1.0E-5, $, $);\n",
+            // Wall 1: straight 5m axis with layer thickness 0.25m and Qto height 3.2m => V = 4.0 m^3.
+            "#20 = IFCCARTESIANPOINT((0., 0., 0.));\n",
+            "#21 = IFCCARTESIANPOINT((5., 0., 0.));\n",
+            "#22 = IFCPOLYLINE((#20, #21));\n",
+            "#23 = IFCSHAPEREPRESENTATION(#10, 'Axis', 'Curve2D', (#22));\n",
+            "#24 = IFCPRODUCTDEFINITIONSHAPE($, $, (#23));\n",
+            "#25 = IFCWALL('0000000000000000000025', $, 'AxisWallLayer', $, $, $, #24, $);\n",
+            "#26 = IFCMATERIALLAYER($, 0.25, .F., $, $, $, $);\n",
+            "#27 = IFCMATERIALLAYERSET((#26), 'W250', $);\n",
+            "#28 = IFCMATERIALLAYERSETUSAGE(#27, .AXIS2., .POSITIVE., -0.125, $);\n",
+            "#29 = IFCRELASSOCIATESMATERIAL('0000000000000000000029', $, $, $, (#25), #28);\n",
+            "#120 = IFCQUANTITYLENGTH('Height', $, $, 3.2, $);\n",
+            "#121 = IFCELEMENTQUANTITY('0000000000000000000121', $, 'Qto_WallBaseQuantities', $, $, (#120));\n",
+            "#122 = IFCRELDEFINESBYPROPERTIES('0000000000000000000122', $, $, $, (#25), #121);\n",
+            // Wall 2: IfcWallStandardCase with L-axis and default 0.2m x 3.0m prism.
+            "#30 = IFCCARTESIANPOINT((10., 0., 0.));\n",
+            "#31 = IFCCARTESIANPOINT((14., 0., 0.));\n",
+            "#32 = IFCCARTESIANPOINT((14., 3., 0.));\n",
+            "#33 = IFCPOLYLINE((#30, #31, #32));\n",
+            "#34 = IFCSHAPEREPRESENTATION(#10, 'Axis', 'Curve2D', (#33));\n",
+            "#35 = IFCPRODUCTDEFINITIONSHAPE($, $, (#34));\n",
+            "#36 = IFCWALLSTANDARDCASE('0000000000000000000036', $, 'AxisWallDefault', $, $, $, #35, $);\n",
+        ));
+
+        let limits = ScanLimits::default();
+        let idx = index_bytes(&step, &limits)?;
+        let inv = build_inverse_graph(&step, &idx, &limits)?;
+        let pl = build_placement_table_bytes(&step, &idx, &limits)?;
+
+        // Default config has axis_wall_fallback: true.
+        let (chunk, report) = tessellate_products_with_report_bytes(
+            &step,
+            &idx,
+            &inv,
+            &pl,
+            &TessellationConfig::default(),
+            &limits,
+        )?;
+        assert_eq!(chunk.element_ids, vec![25, 36]);
+        assert_eq!(report.total_products, 2);
+        assert_eq!(report.tessellated_count, 2);
+        assert_eq!(report.skipped_count, 0);
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .filter(|e| e.reason == DiagnosticReason::AxisFallbackExtrusion)
+                .count(),
+            2
+        );
+
+        // Wall 1 AABB: x in [0, 5], y in [-0.125, 0.125], z in [0, 3.2].
+        assert!((chunk.aabbs_f32[0] - 0.0).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[1] - (-0.125)).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[2] - 0.0).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[3] - 5.0).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[4] - 0.125).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[5] - 3.2).abs() < 1e-5);
+
+        // Wall 2 AABB: x in [10.0, 14.1], y in [-0.1, 3.0], z in [0, 3.0].
+        assert!((chunk.aabbs_f32[6] - 10.0).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[7] - (-0.1)).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[8] - 0.0).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[9] - 14.1).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[10] - 3.0).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[11] - 3.0).abs() < 1e-5);
+
+        // Disabling axis_wall_fallback skips both walls and reports UnsupportedRepresentation.
+        let disabled_cfg = TessellationConfig {
+            axis_wall_fallback: false,
+            ..TessellationConfig::default()
+        };
+        let (empty_chunk, disabled_report) =
+            tessellate_products_with_report_bytes(&step, &idx, &inv, &pl, &disabled_cfg, &limits)?;
+        assert!(empty_chunk.is_empty());
+        assert_eq!(disabled_report.skipped_count, 2);
+        assert_eq!(
+            disabled_report
+                .entries
+                .iter()
+                .filter(|e| e.reason == DiagnosticReason::UnsupportedRepresentation)
+                .count(),
+            2
+        );
 
         Ok(())
     }

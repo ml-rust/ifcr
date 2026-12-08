@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek};
 
 use ifcr_step::{EntityRecord, StepValue};
@@ -6,9 +7,9 @@ use crate::config::TessellationConfig;
 use crate::error::GeomError;
 use crate::polygon::triangulate_3d_face_with_holes;
 use crate::step_io::{
-    EntityReader, cross3, dot3, invalid_geom, opt_bool, parse_pn_index_at, read_cartesian_point,
-    read_point_list_3d_m, req_bool, req_entity_ref, req_entity_ref_list, req_list,
-    resolve_face_index, scale3, sub3, value_as_i64,
+    EntityReader, cross3, dist3, dot3, invalid_geom, opt_bool, parse_pn_index_at,
+    read_cartesian_point, read_point_list_3d_m, req_bool, req_entity_ref, req_entity_ref_list,
+    req_list, resolve_face_index, scale3, sub3, value_as_i64,
 };
 use crate::trimesh::TriMesh;
 
@@ -19,7 +20,7 @@ pub(crate) fn tessellate_faceted_brep<R: Read + Seek>(
     config: &TessellationConfig,
 ) -> Result<TriMesh, GeomError> {
     let outer_id = req_entity_ref(rec, 0)?;
-    let mut mesh =
+    let (mut mesh, _) =
         tessellate_connected_face_set(reader, rec.id, outer_id, length_to_meters, config)?;
     if mesh.is_watertight_closed() && mesh.signed_volume() < 0.0 {
         mesh.flip_winding();
@@ -28,7 +29,7 @@ pub(crate) fn tessellate_faceted_brep<R: Read + Seek>(
     if rec.type_name == "IFCFACETEDBREPWITHVOIDS" {
         let void_ids = req_entity_ref_list(rec, 1)?;
         for void_id in void_ids {
-            let mut void_mesh =
+            let (mut void_mesh, _) =
                 tessellate_connected_face_set(reader, rec.id, void_id, length_to_meters, config)?;
             // Void shell normals point into the cavity (negative signed volume).
             if void_mesh.is_watertight_closed() && void_mesh.signed_volume() > 0.0 {
@@ -41,20 +42,52 @@ pub(crate) fn tessellate_faceted_brep<R: Read + Seek>(
     Ok(mesh)
 }
 
-pub(crate) fn tessellate_surface_model<R: Read + Seek>(
+pub(crate) fn tessellate_surface_model_oriented<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     rec: &EntityRecord,
     length_to_meters: f64,
     config: &TessellationConfig,
-) -> Result<TriMesh, GeomError> {
+    prefer_upward_z: bool,
+) -> Result<(TriMesh, bool), GeomError> {
     let shell_ids = req_entity_ref_list(rec, 0)?;
     let mut mesh = TriMesh::new();
+    let mut open_mesh = TriMesh::new();
     for shell_id in shell_ids {
-        let sub =
+        let (mut sub, is_closed_type) =
             tessellate_connected_face_set(reader, rec.id, shell_id, length_to_meters, config)?;
-        mesh.merge(&sub, config)?;
+        if is_closed_type && sub.is_watertight_closed() {
+            if sub.signed_volume() < 0.0 {
+                sub.flip_winding();
+            }
+            mesh.merge(&sub, config)?;
+        } else {
+            open_mesh.merge(&sub, config)?;
+        }
     }
-    Ok(mesh)
+    let normalized = if open_mesh.is_empty() {
+        false
+    } else {
+        let flipped = orient_open_shell_consistent(&mut open_mesh, prefer_upward_z);
+        mesh.merge(&open_mesh, config)?;
+        flipped
+    };
+    Ok((mesh, normalized))
+}
+
+fn resolve_face_ring(
+    vals: &[StepValue],
+    entity_id: u64,
+    entity_type: &str,
+    coords: &[[f64; 3]],
+    pn_map: Option<&[usize]>,
+) -> Result<Vec<[f64; 3]>, GeomError> {
+    let mut ring = Vec::with_capacity(vals.len());
+    for val in vals {
+        let raw = value_as_i64(val, entity_id, entity_type)?;
+        let idx = resolve_face_index(entity_id, raw, coords.len(), pn_map)?;
+        ring.push(coords[idx as usize]);
+    }
+    Ok(ring)
 }
 
 fn tessellate_connected_face_set<R: Read + Seek>(
@@ -63,10 +96,11 @@ fn tessellate_connected_face_set<R: Read + Seek>(
     shell_id: u64,
     length_to_meters: f64,
     config: &TessellationConfig,
-) -> Result<TriMesh, GeomError> {
+) -> Result<(TriMesh, bool), GeomError> {
     let shell_rec = reader.read_simple(source_id, shell_id)?;
-    match shell_rec.type_name.as_str() {
-        "IFCCLOSEDSHELL" | "IFCOPENSHELL" | "IFCCONNECTEDFACESET" => {}
+    let is_closed_type = match shell_rec.type_name.as_str() {
+        "IFCCLOSEDSHELL" => true,
+        "IFCOPENSHELL" | "IFCCONNECTEDFACESET" => false,
         _ => {
             return Err(invalid_geom(
                 shell_rec.id,
@@ -74,7 +108,7 @@ fn tessellate_connected_face_set<R: Read + Seek>(
                 "expected IfcClosedShell, IfcOpenShell, or IfcConnectedFaceSet",
             ));
         }
-    }
+    };
 
     let face_ids = req_entity_ref_list(&shell_rec, 0)?;
     let mut mesh = TriMesh::new();
@@ -155,7 +189,7 @@ fn tessellate_connected_face_set<R: Read + Seek>(
         }
     }
 
-    Ok(mesh)
+    Ok((mesh, is_closed_type))
 }
 
 fn select_outer_bound(bounds: &[(bool, Vec<[f64; 3]>)]) -> usize {
@@ -190,12 +224,13 @@ fn polygon_area_3d_sq(pts: &[[f64; 3]]) -> f64 {
     dot3(sum, sum)
 }
 
-pub(crate) fn tessellate_polygonal_face_set<R: Read + Seek>(
+pub(crate) fn tessellate_polygonal_face_set_oriented<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     rec: &EntityRecord,
     length_to_meters: f64,
     config: &TessellationConfig,
-) -> Result<TriMesh, GeomError> {
+    prefer_upward_z: bool,
+) -> Result<(TriMesh, bool), GeomError> {
     let coords_id = req_entity_ref(rec, 0)?;
     let coords = read_point_list_3d_m(
         reader,
@@ -235,12 +270,13 @@ pub(crate) fn tessellate_polygonal_face_set<R: Read + Seek>(
             ));
         }
 
-        let mut outer_3d = Vec::with_capacity(outer_vals.len());
-        for val in outer_vals {
-            let raw = value_as_i64(val, face_rec.id, &face_rec.type_name)?;
-            let idx = resolve_face_index(face_rec.id, raw, coords.len(), pn_map.as_deref())?;
-            outer_3d.push(coords[idx as usize]);
-        }
+        let outer_3d = resolve_face_ring(
+            outer_vals,
+            face_rec.id,
+            &face_rec.type_name,
+            &coords,
+            pn_map.as_deref(),
+        )?;
 
         let mut holes_3d = Vec::with_capacity(void_lists.len());
         for void_item in void_lists {
@@ -258,13 +294,13 @@ pub(crate) fn tessellate_polygonal_face_set<R: Read + Seek>(
                     "InnerCoordIndices loop must contain at least 3 indices",
                 ));
             }
-            let mut hole = Vec::with_capacity(hole_vals.len());
-            for val in hole_vals {
-                let raw = value_as_i64(val, face_rec.id, &face_rec.type_name)?;
-                let idx = resolve_face_index(face_rec.id, raw, coords.len(), pn_map.as_deref())?;
-                hole.push(coords[idx as usize]);
-            }
-            holes_3d.push(hole);
+            holes_3d.push(resolve_face_ring(
+                hole_vals,
+                face_rec.id,
+                &face_rec.type_name,
+                &coords,
+                pn_map.as_deref(),
+            )?);
         }
 
         if let Some((face_verts, face_tris)) =
@@ -274,11 +310,224 @@ pub(crate) fn tessellate_polygonal_face_set<R: Read + Seek>(
         }
     }
 
-    if closed == Some(true) && mesh.is_watertight_closed() && mesh.signed_volume() < 0.0 {
-        mesh.flip_winding();
+    let normalized = if closed == Some(true) {
+        if mesh.is_watertight_closed() && mesh.signed_volume() < 0.0 {
+            mesh.flip_winding();
+        }
+        false
+    } else {
+        orient_open_shell_consistent(&mut mesh, prefer_upward_z)
+    };
+
+    Ok((mesh, normalized))
+}
+
+/// Normalizes triangle winding on an open-shell [`TriMesh`] using edge-adjacency BFS across
+/// manifold edges so every connected component shares consistent orientation.
+///
+/// When `prefer_upward_z` is `true` (e.g. for `IfcRoof` or `IfcSlab` open shells), components
+/// whose area-weighted average normal points downward (`z < 0`) are flipped upward (`+Z`).
+/// Returns `true` if any triangle winding was modified.
+pub fn orient_open_shell_consistent(mesh: &mut TriMesh, prefer_upward_z: bool) -> bool {
+    if mesh.tris.is_empty() || mesh.verts.is_empty() {
+        return false;
+    }
+    let flipped = bfs_orient_manifold_edges(mesh, prefer_upward_z);
+    let mut changed = false;
+    for (tri, do_flip) in mesh.tris.iter_mut().zip(flipped) {
+        if do_flip {
+            tri.swap(1, 2);
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[derive(Clone, Copy)]
+enum EdgeIncident {
+    One((usize, bool)),
+    Two((usize, bool), (usize, bool)),
+    NonManifold,
+}
+
+fn bfs_orient_manifold_edges(mesh: &TriMesh, prefer_upward_z: bool) -> Vec<bool> {
+    let n_tris = mesh.tris.len();
+    let mut flipped = vec![false; n_tris];
+    let Some((min_p, max_p)) = mesh.aabb() else {
+        return flipped;
+    };
+    let diag = dist3(min_p, max_p).max(1.0);
+    let snap_tol = 1e-6 * diag;
+    let canon = canonicalize_vertices(&mesh.verts, snap_tol);
+
+    let mut tri_edges: Vec<[((usize, usize), bool); 3]> = Vec::with_capacity(n_tris);
+    let mut degenerate = vec![false; n_tris];
+    let mut edge_tris: HashMap<(usize, usize), EdgeIncident> = HashMap::with_capacity(n_tris * 2);
+
+    for (t_idx, &[i0, i1, i2]) in mesh.tris.iter().enumerate() {
+        let Some(&c0) = canon.get(i0 as usize) else {
+            degenerate[t_idx] = true;
+            tri_edges.push([((0, 0), false); 3]);
+            continue;
+        };
+        let Some(&c1) = canon.get(i1 as usize) else {
+            degenerate[t_idx] = true;
+            tri_edges.push([((0, 0), false); 3]);
+            continue;
+        };
+        let Some(&c2) = canon.get(i2 as usize) else {
+            degenerate[t_idx] = true;
+            tri_edges.push([((0, 0), false); 3]);
+            continue;
+        };
+        if c0 == c1 || c1 == c2 || c2 == c0 {
+            degenerate[t_idx] = true;
+            tri_edges.push([((0, 0), false); 3]);
+            continue;
+        }
+        let pairs = [(c0, c1), (c1, c2), (c2, c0)];
+        let mut edges = [((0, 0), false); 3];
+        for (e, &(a, b)) in pairs.iter().enumerate() {
+            let (key, forward) = if a < b {
+                ((a, b), true)
+            } else {
+                ((b, a), false)
+            };
+            edges[e] = (key, forward);
+            edge_tris
+                .entry(key)
+                .and_modify(|slot| {
+                    *slot = match *slot {
+                        EdgeIncident::One(first) => EdgeIncident::Two(first, (t_idx, forward)),
+                        EdgeIncident::Two(..) | EdgeIncident::NonManifold => {
+                            EdgeIncident::NonManifold
+                        }
+                    };
+                })
+                .or_insert(EdgeIncident::One((t_idx, forward)));
+        }
+        tri_edges.push(edges);
     }
 
-    Ok(mesh)
+    let mut visited = vec![false; n_tris];
+    let mut queue = VecDeque::new();
+
+    for seed in 0..n_tris {
+        if visited[seed] || degenerate[seed] {
+            continue;
+        }
+        visited[seed] = true;
+        flipped[seed] = false;
+        queue.push_back(seed);
+        let mut comp = vec![seed];
+
+        while let Some(u) = queue.pop_front() {
+            let u_flip = flipped[u];
+            for &(key, u_forward) in &tri_edges[u] {
+                let u_eff = u_forward ^ u_flip;
+                let Some(&EdgeIncident::Two(e0, e1)) = edge_tris.get(&key) else {
+                    continue;
+                };
+                for (v, v_forward) in [e0, e1] {
+                    if v == u || visited[v] || degenerate[v] {
+                        continue;
+                    }
+                    visited[v] = true;
+                    flipped[v] = v_forward == u_eff;
+                    queue.push_back(v);
+                    comp.push(v);
+                }
+            }
+        }
+
+        let mut area_vec_sum = [0.0_f64; 3];
+        let mut total_area2 = 0.0_f64;
+        let mut flipped_area2 = 0.0_f64;
+        let mut unflipped_area2 = 0.0_f64;
+
+        for &t in &comp {
+            let [i0, i1, i2] = mesh.tris[t];
+            let p0 = mesh.verts[i0 as usize];
+            let p1 = mesh.verts[i1 as usize];
+            let p2 = mesh.verts[i2 as usize];
+            let mut cr = cross3(sub3(p1, p0), sub3(p2, p0));
+            let mag = dot3(cr, cr).sqrt();
+            total_area2 += mag;
+            if flipped[t] {
+                cr = [-cr[0], -cr[1], -cr[2]];
+                flipped_area2 += mag;
+            } else {
+                unflipped_area2 += mag;
+            }
+            area_vec_sum[0] += cr[0];
+            area_vec_sum[1] += cr[1];
+            area_vec_sum[2] += cr[2];
+        }
+
+        let invert_comp =
+            if prefer_upward_z && area_vec_sum[2].abs() > 1e-12 * total_area2.max(1e-24) {
+                area_vec_sum[2] < 0.0
+            } else {
+                flipped_area2 > unflipped_area2 + 1e-15 * total_area2
+            };
+
+        if invert_comp {
+            for &t in &comp {
+                flipped[t] = !flipped[t];
+            }
+        }
+    }
+
+    flipped
+}
+
+fn canonicalize_vertices(verts: &[[f64; 3]], snap_tol: f64) -> Vec<usize> {
+    let cell = snap_tol.max(1e-12);
+    let mut reps: Vec<[f64; 3]> = Vec::with_capacity(verts.len());
+    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::with_capacity(verts.len());
+    let mut canon = Vec::with_capacity(verts.len());
+
+    for &p in verts {
+        let gx = (p[0] / cell).round() as i64;
+        let gy = (p[1] / cell).round() as i64;
+        let gz = (p[2] / cell).round() as i64;
+        let mut found = None;
+        'search: for dx in -1..=1 {
+            let Some(nx) = gx.checked_add(dx) else {
+                continue;
+            };
+            for dy in -1..=1 {
+                let Some(ny) = gy.checked_add(dy) else {
+                    continue;
+                };
+                for dz in -1..=1 {
+                    let Some(nz) = gz.checked_add(dz) else {
+                        continue;
+                    };
+                    if let Some(bucket) = grid.get(&(nx, ny, nz)) {
+                        for &cid in bucket {
+                            if dist3(reps[cid], p) <= cell {
+                                found = Some(cid);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cid = match found {
+            Some(id) => id,
+            None => {
+                let id = reps.len();
+                reps.push(p);
+                grid.entry((gx, gy, gz)).or_default().push(id);
+                id
+            }
+        };
+        canon.push(cid);
+    }
+
+    canon
 }
 
 #[cfg(test)]
@@ -514,6 +763,112 @@ mod tests {
                 len: 3
             })
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn inverted_winding_open_shell_roof_normalizes_upward_z()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::orient_open_shell_consistent;
+        use crate::diagnostics::DiagnosticReason;
+        use crate::mesh::tessellate_products_with_report_bytes;
+        use crate::trimesh::TriMesh;
+
+        // Direct unit test: gable roof with one downward (-Z) slope and one inverted slope.
+        let mut roof_mesh = TriMesh {
+            verts: vec![
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 1.0],
+                [2.0, 4.0, 1.0],
+                [0.0, 4.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [4.0, 4.0, 0.0],
+            ],
+            tris: vec![
+                // Left slope pointing downward (-Z)
+                [0, 2, 1],
+                [0, 3, 2],
+                // Right slope: one downward, one upward (mixed winding)
+                [1, 2, 5],
+                [1, 4, 5],
+            ],
+        };
+        assert!(orient_open_shell_consistent(&mut roof_mesh, true));
+        let mut avg_nz = 0.0_f64;
+        for &[i0, i1, i2] in &roof_mesh.tris {
+            let cr = cross3(
+                sub3(roof_mesh.verts[i1 as usize], roof_mesh.verts[i0 as usize]),
+                sub3(roof_mesh.verts[i2 as usize], roof_mesh.verts[i0 as usize]),
+            );
+            assert!(
+                cr[2] > 0.0,
+                "every roof triangle normal must point +Z, got {cr:?}"
+            );
+            avg_nz += cr[2];
+        }
+        avg_nz /= roof_mesh.tris.len() as f64;
+        assert!(avg_nz > 0.0);
+        // Second call must report no further modification.
+        assert!(!orient_open_shell_consistent(&mut roof_mesh, true));
+
+        // End-to-end IfcRoof with inverted IfcPolygonalFaceSet (Closed=.F.) and
+        // inverted IfcFaceBasedSurfaceModel.
+        let step = wrap_step(concat!(
+            "#10 = IFCGEOMETRICREPRESENTATIONCONTEXT($, 'Model', 3, 1.0E-5, $, $);\n",
+            // Roof 1: IfcPolygonalFaceSet with CW (downward -Z) winding and Closed=.F.
+            "#20 = IFCCARTESIANPOINTLIST3D(((0., 0., 3.), (0., 4., 3.), (4., 4., 3.), (4., 0., 3.)));\n",
+            "#21 = IFCINDEXEDPOLYGONALFACE((1, 2, 3, 4));\n",
+            "#22 = IFCPOLYGONALFACESET(#20, .F., (#21), $);\n",
+            "#23 = IFCSHAPEREPRESENTATION(#10, 'Body', 'Tessellation', (#22));\n",
+            "#24 = IFCPRODUCTDEFINITIONSHAPE($, $, (#23));\n",
+            "#25 = IFCROOF('0000000000000000000025', $, 'InvertedRoofPFS', $, $, $, #24, $, $);\n",
+            // Roof 2: IfcFaceBasedSurfaceModel with downward (-Z) winding.
+            "#30 = IFCCARTESIANPOINT((10., 0., 3.));\n",
+            "#31 = IFCCARTESIANPOINT((10., 4., 3.));\n",
+            "#32 = IFCCARTESIANPOINT((14., 4., 3.));\n",
+            "#33 = IFCCARTESIANPOINT((14., 0., 3.));\n",
+            "#34 = IFCPOLYLOOP((#30, #31, #32, #33));\n",
+            "#35 = IFCFACEOUTERBOUND(#34, .T.);\n",
+            "#36 = IFCFACE((#35));\n",
+            "#37 = IFCCONNECTEDFACESET((#36));\n",
+            "#38 = IFCFACEBASEDSURFACEMODEL((#37));\n",
+            "#39 = IFCSHAPEREPRESENTATION(#10, 'Body', 'SurfaceModel', (#38));\n",
+            "#40 = IFCPRODUCTDEFINITIONSHAPE($, $, (#39));\n",
+            "#41 = IFCROOF('0000000000000000000041', $, 'InvertedRoofFBSM', $, $, $, #40, $, $);\n",
+        ));
+
+        let limits = ScanLimits::default();
+        let idx = index_bytes(&step, &limits)?;
+        let inv = build_inverse_graph(&step, &idx, &limits)?;
+        let pl = build_placement_table_bytes(&step, &idx, &limits)?;
+        let (chunk, report) = tessellate_products_with_report_bytes(
+            &step,
+            &idx,
+            &inv,
+            &pl,
+            &TessellationConfig::default(),
+            &limits,
+        )?;
+
+        assert_eq!(chunk.element_ids, vec![25, 41]);
+        let avg_normal_z: f64 = chunk
+            .normals_f32
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|n| f64::from(n[2]))
+            .sum::<f64>()
+            / (chunk.vertex_count() as f64);
+        assert!(avg_normal_z > 0.9, "average_normal_z={avg_normal_z}");
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .filter(|e| e.reason == DiagnosticReason::WindingNormalized)
+                .count(),
+            2
+        );
 
         Ok(())
     }

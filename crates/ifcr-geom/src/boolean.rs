@@ -138,6 +138,7 @@ fn eval_boolean_operand<R: Read + Seek>(
                 rec.id,
                 curve_id,
                 length_to_meters,
+                angle_to_radians,
                 config.circle_segments,
                 config.max_vertices_per_mesh,
             )?;
@@ -202,7 +203,7 @@ fn read_half_space_base<R: Read + Seek>(
     Ok((origin, material_outward))
 }
 
-fn read_bounding_box<R: Read + Seek>(
+pub(crate) fn read_bounding_box<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     source_id: u64,
     box_id: u64,
@@ -716,7 +717,7 @@ fn pop_next_loop_edge(
     Some(dsts.swap_remove(best_pos))
 }
 
-fn build_axis_box_mesh(min_p: [f64; 3], max_p: [f64; 3]) -> TriMesh {
+pub(crate) fn build_axis_box_mesh(min_p: [f64; 3], max_p: [f64; 3]) -> TriMesh {
     let [x0, y0, z0] = min_p;
     let [x1, y1, z1] = max_p;
     let verts = vec![

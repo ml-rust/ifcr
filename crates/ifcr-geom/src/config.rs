@@ -25,6 +25,14 @@ pub struct TessellationConfig {
     pub max_repr_depth: usize,
     /// Relative-to-center (RTC) origin shift in meters subtracted in `f64` before `F32` narrowing.
     pub origin_shift_m: [f64; 3],
+    /// Skip emitting `IfcOpeningElement` products into output meshes (default: `false`).
+    pub skip_opening_elements: bool,
+    /// Subtract voiding `IfcOpeningElement` geometry from host elements via `IfcRelVoidsElement`
+    /// using boolean CSG difference (default: `false`).
+    pub apply_void_openings: bool,
+    /// Extrude a fallback wall prism along `'Axis'` when an `IfcWall` or `IfcWallStandardCase`
+    /// has an `'Axis'` representation and no `'Body'` representation (default: `true`).
+    pub axis_wall_fallback: bool,
 }
 
 impl Default for TessellationConfig {
@@ -35,6 +43,9 @@ impl Default for TessellationConfig {
             max_triangles_per_mesh: 8_000_000,
             max_repr_depth: 16,
             origin_shift_m: [0.0; 3],
+            skip_opening_elements: false,
+            apply_void_openings: false,
+            axis_wall_fallback: true,
         }
     }
 }

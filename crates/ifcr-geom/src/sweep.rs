@@ -17,6 +17,7 @@ pub(crate) fn tessellate_swept_disk_solid<R: Read + Seek>(
     reader: &mut EntityReader<'_, R>,
     rec: &EntityRecord,
     length_to_meters: f64,
+    angle_to_radians: f64,
     config: &TessellationConfig,
 ) -> Result<TriMesh, GeomError> {
     let curve_id = req_entity_ref(rec, 0)?;
@@ -57,6 +58,7 @@ pub(crate) fn tessellate_swept_disk_solid<R: Read + Seek>(
         rec.id,
         curve_id,
         length_to_meters,
+        angle_to_radians,
         config.circle_segments,
         config.max_vertices_per_mesh,
     )?;
@@ -478,7 +480,7 @@ pub(crate) fn tessellate_revolved_area_solid<R: Read + Seek>(
     length_to_meters: f64,
     angle_to_radians: f64,
     config: &TessellationConfig,
-) -> Result<TriMesh, GeomError> {
+) -> Result<(TriMesh, Option<(u64, String)>), GeomError> {
     let profile_id = req_entity_ref(rec, 0)?;
     let pos_id = opt_entity_ref(rec, 1)?;
     let axis_id = req_entity_ref(rec, 2)?;
@@ -514,7 +516,14 @@ pub(crate) fn tessellate_revolved_area_solid<R: Read + Seek>(
         None => IDENTITY_MAT4,
     };
 
-    let profile = read_swept_profile_2d(reader, rec.id, profile_id, length_to_meters, config)?;
+    let profile = read_swept_profile_2d(
+        reader,
+        rec.id,
+        profile_id,
+        length_to_meters,
+        angle_to_radians,
+        config,
+    )?;
     let SweptProfile2D::Triangulated {
         outer,
         holes,
@@ -523,11 +532,18 @@ pub(crate) fn tessellate_revolved_area_solid<R: Read + Seek>(
         smooth_side_walls,
     } = profile
     else {
-        return Ok(TriMesh::new());
+        let SweptProfile2D::Unsupported {
+            entity_id,
+            type_name,
+        } = profile
+        else {
+            return Ok((TriMesh::new(), None));
+        };
+        return Ok((TriMesh::new(), Some((entity_id, type_name))));
     };
 
     if cap_tris.is_empty() {
-        return Ok(TriMesh::new());
+        return Ok((TriMesh::new(), None));
     }
 
     // Pick an interior point of the first non-degenerate cap triangle to determine sweep normal sign.
@@ -640,7 +656,7 @@ pub(crate) fn tessellate_revolved_area_solid<R: Read + Seek>(
 
     mesh.check_limits(config)?;
     mesh.transform(solid_pos);
-    Ok(mesh)
+    Ok((mesh, None))
 }
 
 fn push_non_degenerate_quad(mesh: &mut TriMesh, bi: u32, bj: u32, tj: u32, ti: u32, flip: bool) {
@@ -929,6 +945,85 @@ mod tests {
 
         // Every vertex normal must be finite (no NaN on axis vertices).
         assert!(chunk.normals_f32.iter().all(|v| v.is_finite()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn reinforcing_bar_over_composite_curve_trimmed_curve_and_circle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limits = ScanLimits::default();
+        let config = TessellationConfig {
+            circle_segments: 16,
+            ..TessellationConfig::default()
+        };
+
+        // L-shaped rebar: straight line (0,0,0)->(1,0,0), 90-deg circular bend R=0.2 around (1,0.2,0)
+        // using DEGREE units in IfcTrimmedCurve(IfcCircle), then straight line (1.2,0.2,0)->(1.2,1.0,0).
+        let step = wrap_step(concat!(
+            "#1 = IFCPROJECT('0000000000000000000001', $, 'Rebar', $, $, $, $, (#10), #2);\n",
+            "#2 = IFCUNITASSIGNMENT((#3, #6));\n",
+            "#3 = IFCSIUNIT(*, .LENGTHUNIT., $, .METRE.);\n",
+            "#4 = IFCSIUNIT(*, .PLANEANGLEUNIT., $, .RADIAN.);\n",
+            "#5 = IFCMEASUREWITHUNIT(IFCPLANEANGLEMEASURE(0.017453292519943295), #4);\n",
+            "#6 = IFCCONVERSIONBASEDUNIT(#7, .PLANEANGLEUNIT., 'DEGREE', #5);\n",
+            "#7 = IFCDIMENSIONALEXPONENTS(0, 0, 0, 0, 0, 0, 0);\n",
+            "#10 = IFCGEOMETRICREPRESENTATIONCONTEXT($, 'Model', 3, 1.0E-5, $, $);\n",
+            // Straight 1 via IfcTrimmedCurve(IfcLine)
+            "#11 = IFCCARTESIANPOINT((0., 0., 0.));\n",
+            "#12 = IFCDIRECTION((1., 0., 0.));\n",
+            "#13 = IFCVECTOR(#12, 1.);\n",
+            "#14 = IFCLINE(#11, #13);\n",
+            "#15 = IFCTRIMMEDCURVE(#14, (IFCPARAMETERVALUE(0.)), (IFCPARAMETERVALUE(1.)), .T., .PARAMETER.);\n",
+            "#16 = IFCCOMPOSITECURVESEGMENT(.CONTINUOUS., .T., #15);\n",
+            // 90-deg circular arc via IfcTrimmedCurve(IfcCircle) from -90 deg to 0 deg
+            "#20 = IFCCARTESIANPOINT((1., 0.2, 0.));\n",
+            "#21 = IFCAXIS2PLACEMENT3D(#20, $, $);\n",
+            "#22 = IFCCIRCLE(#21, 0.2);\n",
+            "#23 = IFCTRIMMEDCURVE(#22, (IFCPARAMETERVALUE(-90.)), (IFCPARAMETERVALUE(0.)), .T., .PARAMETER.);\n",
+            "#24 = IFCCOMPOSITECURVESEGMENT(.CONTINUOUS., .T., #23);\n",
+            // Straight 2 via IfcPolyline
+            "#30 = IFCCARTESIANPOINT((1.2, 0.2, 0.));\n",
+            "#31 = IFCCARTESIANPOINT((1.2, 1.0, 0.));\n",
+            "#32 = IFCPOLYLINE((#30, #31));\n",
+            "#33 = IFCCOMPOSITECURVESEGMENT(.CONTINUOUS., .T., #32);\n",
+            "#35 = IFCCOMPOSITECURVE((#16, #24, #33), .F.);\n",
+            "#36 = IFCSWEPTDISKSOLID(#35, 0.015, $, $, $);\n",
+            "#37 = IFCSHAPEREPRESENTATION(#10, 'Body', 'SweptSolid', (#36));\n",
+            "#38 = IFCPRODUCTDEFINITIONSHAPE($, $, (#37));\n",
+            "#40 = IFCREINFORCINGBAR('0000000000000000000040', $, 'RebarComp', $, $, $, #38, $, $, $, $, $, .MAIN., .PLAIN.);\n",
+            // Circular stirrup directly over IfcCircle
+            "#50 = IFCCARTESIANPOINT((0., 0., 2.));\n",
+            "#51 = IFCAXIS2PLACEMENT3D(#50, $, $);\n",
+            "#52 = IFCCIRCLE(#51, 0.25);\n",
+            "#53 = IFCSWEPTDISKSOLID(#52, 0.01, $, $, $);\n",
+            "#54 = IFCSHAPEREPRESENTATION(#10, 'Body', 'SweptSolid', (#53));\n",
+            "#55 = IFCPRODUCTDEFINITIONSHAPE($, $, (#54));\n",
+            "#56 = IFCREINFORCINGBAR('0000000000000000000056', $, 'Stirrup', $, $, $, #55, $, $, $, $, $, .SHEAR., .PLAIN.);\n",
+        ));
+
+        let idx = index_bytes(&step, &limits)?;
+        let inv = build_inverse_graph(&step, &idx, &limits)?;
+        let pl = build_placement_table_bytes(&step, &idx, &limits)?;
+        let chunk = tessellate_products_bytes(&step, &idx, &inv, &pl, &config, &limits)?;
+
+        assert_eq!(chunk.element_ids, vec![40, 56]);
+        assert!(chunk.triangle_count() > 50);
+        assert!(chunk.normals_f32.iter().all(|v| v.is_finite()));
+
+        // Composite bar spans X in [0.0, 1.215], Y in [-0.015, 1.0], Z in [-0.015, 0.015].
+        assert!((chunk.aabbs_f32[0] - 0.0).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[1] - (-0.015)).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[2] - (-0.015)).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[3] - 1.215).abs() < 1e-4);
+        assert!((chunk.aabbs_f32[4] - 1.0).abs() < 1e-5);
+        assert!((chunk.aabbs_f32[5] - 0.015).abs() < 1e-5);
+
+        // Circular stirrup at Z=2.0 spans X/Y in [-0.26, 0.26].
+        assert!((chunk.aabbs_f32[6] - (-0.26)).abs() < 0.02);
+        assert!((chunk.aabbs_f32[9] - 0.26).abs() < 0.02);
+        assert!((chunk.aabbs_f32[8] - 1.99).abs() < 0.01);
+        assert!((chunk.aabbs_f32[11] - 2.01).abs() < 0.01);
 
         Ok(())
     }

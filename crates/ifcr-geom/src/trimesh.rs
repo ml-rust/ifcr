@@ -5,19 +5,37 @@ use crate::error::GeomError;
 use crate::step_io::{cross3, det3_mat4, dot3, sub3, transform_point3};
 
 /// Intermediate double-precision triangle mesh in meters before `f32` narrowing.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TriMesh {
-    pub(crate) verts: Vec<[f64; 3]>,
-    pub(crate) tris: Vec<[u32; 3]>,
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TriMesh {
+    /// Vertex positions `[x, y, z]` in meters.
+    pub verts: Vec<[f64; 3]>,
+    /// 0-based triangle vertex index triples.
+    pub tris: Vec<[u32; 3]>,
 }
 
 impl TriMesh {
-    pub(crate) fn new() -> Self {
+    /// Creates an empty [`TriMesh`].
+    #[must_use]
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Returns `true` when the mesh contains zero vertices or zero triangles.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         self.verts.is_empty() || self.tris.is_empty()
+    }
+
+    /// Returns the number of vertices in this mesh.
+    #[must_use]
+    pub fn vertex_count(&self) -> usize {
+        self.verts.len()
+    }
+
+    /// Returns the number of triangles in this mesh.
+    #[must_use]
+    pub fn triangle_count(&self) -> usize {
+        self.tris.len()
     }
 
     pub(crate) fn check_limits(&self, config: &TessellationConfig) -> Result<(), GeomError> {
@@ -93,7 +111,9 @@ impl TriMesh {
         }
     }
 
-    pub(crate) fn aabb(&self) -> Option<([f64; 3], [f64; 3])> {
+    /// Computes the axis-aligned bounding box `([min_x, min_y, min_z], [max_x, max_y, max_z])`.
+    #[must_use]
+    pub fn aabb(&self) -> Option<([f64; 3], [f64; 3])> {
         if self.verts.is_empty() {
             return None;
         }
@@ -108,7 +128,9 @@ impl TriMesh {
         Some((min_p, max_p))
     }
 
-    pub(crate) fn signed_volume(&self) -> f64 {
+    /// Computes the signed volume of the mesh relative to its first vertex.
+    #[must_use]
+    pub fn signed_volume(&self) -> f64 {
         let Some(&origin) = self.verts.first() else {
             return 0.0;
         };
