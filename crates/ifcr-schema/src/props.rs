@@ -319,24 +319,65 @@ fn extract_one_impl<R: Read + Seek>(
             continue;
         }
 
-        for &def_id in &cached_rel.definition_ids {
-            let cached_def = match cache.defs.entry(def_id) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let def_rec = reader.read_simple(span.id, def_id)?;
-                    let parsed_def = parse_pset_definition(reader, &def_rec)?;
-                    entry.insert(parsed_def)
-                }
-            };
-            match cached_def {
-                CachedPsetDef::PropertySet(pset) => out.property_sets.push(pset.clone()),
-                CachedPsetDef::ElementQuantity(qto) => out.quantities.push(qto.clone()),
-                CachedPsetDef::Ignored => {}
-            }
-        }
+        push_pset_definitions(
+            reader,
+            span.id,
+            &cached_rel.definition_ids,
+            &mut cache.defs,
+            &mut out,
+        )?;
     }
 
     Ok(out)
+}
+
+pub(crate) fn extract_pset_definitions_bytes(
+    bytes: &[u8],
+    index: &EntityIndex,
+    source_id: u64,
+    definition_ids: &[u64],
+    limits: &ScanLimits,
+    cache: &mut PropertyCache,
+) -> Result<ElementProperties, SchemaError> {
+    let mut reader = EntityReader::from_bytes(bytes, index, limits);
+    let mut out = ElementProperties {
+        element_id: source_id,
+        property_sets: Vec::new(),
+        quantities: Vec::new(),
+    };
+    push_pset_definitions(
+        &mut reader,
+        source_id,
+        definition_ids,
+        &mut cache.defs,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+fn push_pset_definitions<R: Read + Seek>(
+    reader: &mut EntityReader<'_, R>,
+    source_id: u64,
+    definition_ids: &[u64],
+    defs: &mut HashMap<u64, CachedPsetDef>,
+    out: &mut ElementProperties,
+) -> Result<(), SchemaError> {
+    for &def_id in definition_ids {
+        let cached_def = match defs.entry(def_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let def_rec = reader.read_simple(source_id, def_id)?;
+                let parsed_def = parse_pset_definition(reader, &def_rec)?;
+                entry.insert(parsed_def)
+            }
+        };
+        match cached_def {
+            CachedPsetDef::PropertySet(pset) => out.property_sets.push(pset.clone()),
+            CachedPsetDef::ElementQuantity(qto) => out.quantities.push(qto.clone()),
+            CachedPsetDef::Ignored => {}
+        }
+    }
+    Ok(())
 }
 
 fn parse_rel_defines_by_properties(
