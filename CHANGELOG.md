@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
+### Added
+
+- `ifcr-step`: add zero-copy `StepByteIndex` with O(N) type-grouped CSR and `BorrowedRecord` / `RawArg` attribute slicing for large STEP files.
+- `ifcr-schema`: add `IfcRelDefinesByType` type inheritance and merged property extraction (`types`), `IfcPresentationLayerAssignment` / `IfcPresentationLayerWithStyle` (`layers`), `ElementMetadata` (`metadata`), and IFC 4.3 `IfcAlignment` horizontal/vertical decoding, exact `f64` evaluation, `IfcLinearPlacement` resolution, and sub-micrometer vertical profile export (`alignment`, `placement`).
+- `ifcr-geom`: add `IfcMappedItem` prototype caching and instanced scene output (`instancing`), structured copyable `ImportDiagnosticReport` with zero silent drops (`diagnostics`), `IfcTrimmedCurve` / `IfcCompositeCurve` / `IfcCircle` rebar curves (`curve`), `I`/`L`/`T`/`U` steel profiles (`profile`), open-shell BFS winding orientation + upward roof normalization (`brep`), boolean void openings, and `'Axis'` wall fallback (`mesh`).
+
 ## [0.4.0] - 2026-12-06
 
 ### Added
@@ -27,6 +35,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: streaming ISO 10303-21 STEP reader/writer, IFC4/IFC4.3 ADD2 schema and `IfcMapConversion`, fast preview mesh extraction, and buildingSMART IDS 1.0 validator.
 
-[Unreleased]: https://github.com/ml-rust/ifcr/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ml-rust/ifcr/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ml-rust/ifcr/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ml-rust/ifcr/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ml-rust/ifcr/releases/tag/v0.3.0

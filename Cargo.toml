@@ -4,7 +4,7 @@ default-members = [".", "crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -16,10 +16,10 @@ thiserror = "2.0"
 rayon = "1.12"
 rkyv = "0.8"
 numr = { version = "1.0", default-features = false }
-ifcr-step = { path = "crates/ifcr-step", version = "=0.4.0" }
-ifcr-schema = { path = "crates/ifcr-schema", version = "=0.4.0" }
-ifcr-geom = { path = "crates/ifcr-geom", version = "=0.4.0" }
-ifcr-ids = { path = "crates/ifcr-ids", version = "=0.4.0" }
+ifcr-step = { path = "crates/ifcr-step", version = "=0.5.0" }
+ifcr-schema = { path = "crates/ifcr-schema", version = "=0.5.0" }
+ifcr-geom = { path = "crates/ifcr-geom", version = "=0.5.0" }
+ifcr-ids = { path = "crates/ifcr-ids", version = "=0.5.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
