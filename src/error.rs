@@ -1,4 +1,4 @@
-//! Unified error type for top-level `ifcr` operations and `.aecr-cache` streaming I/O.
+//! Unified error type for top-level `ifcr` operations and `.ifcr-cache` streaming I/O.
 
 use thiserror::Error;
 
@@ -20,7 +20,7 @@ pub enum IfcError {
     /// Standard I/O error while reading, seeking, or writing cache files.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// Malformed, corrupted, truncated, or unsupported `.aecr-cache` archive.
+    /// Malformed, corrupted, truncated, or unsupported `.ifcr-cache` archive.
     #[error("cache error: {detail}")]
     Cache {
         /// Explanation of the cache error.
@@ -32,7 +32,7 @@ pub enum IfcError {
         /// Explanation of the ZIP archive error.
         detail: String,
     },
-    /// Requested `GlobalId` does not exist in the opened `.aecr-cache` index.
+    /// Requested `GlobalId` does not exist in the opened `.ifcr-cache` index.
     #[error("element not found in cache: {global_id}")]
     NotFound {
         /// Missing IFC `GlobalId`.

@@ -1,4 +1,4 @@
-//! 50,000-element IFC4.3 `.aecr-cache` FluxBench suite for `ifcr`.
+//! 50,000-element IFC4.3 `.ifcr-cache` FluxBench suite for `ifcr`.
 
 #![forbid(unsafe_code)]
 
@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use fluxbench::flux;
 use fluxbench::prelude::*;
 use ifcr::schema::IfcGuid;
-use ifcr::{AecrCacheReader, AecrCacheWriter};
+use ifcr::{IfcrCacheReader, IfcrCacheWriter};
 
 type BenchResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -51,7 +51,7 @@ fn make_guid(seed: u128) -> String {
 fn temp_cache_path(suffix: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     let pid = std::process::id();
-    p.push(format!("ifcr_fluxbench_50k_{suffix}_{pid}.aecr-cache"));
+    p.push(format!("ifcr_fluxbench_50k_{suffix}_{pid}.ifcr-cache"));
     p
 }
 
@@ -227,14 +227,14 @@ fn synthesize_50k_ifc4x3_step() -> BenchResult<(Vec<u8>, Vec<String>)> {
 }
 
 #[flux::group(
-    id = "aecr_cache_50k",
-    description = "50,000-element IFC4.3 .aecr-cache build, preview open, and lazy hydration benchmarks"
+    id = "ifcr_cache_50k",
+    description = "50,000-element IFC4.3 .ifcr-cache build, preview open, and lazy hydration benchmarks"
 )]
 #[allow(dead_code)]
-struct AecrCache50kGroup;
+struct IfcrCache50kGroup;
 
-#[flux::bench(group = "aecr_cache_50k", throughput_elements = 50000)]
-fn aecr_cache_build_50k(b: &mut Bencher) {
+#[flux::bench(group = "ifcr_cache_50k", throughput_elements = 50000)]
+fn ifcr_cache_build_50k(b: &mut Bencher) {
     let Ok((step_bytes, _)) = synthesize_50k_ifc4x3_step() else {
         return;
     };
@@ -242,36 +242,36 @@ fn aecr_cache_build_50k(b: &mut Bencher) {
     let _guard = TempFileGuard(cache_path.clone());
 
     b.iter(|| {
-        AecrCacheWriter::write_from_step_bytes(&step_bytes, &cache_path)
+        IfcrCacheWriter::write_from_step_bytes(&step_bytes, &cache_path)
             .map(|report| report.element_count)
     });
 }
 
-#[flux::bench(group = "aecr_cache_50k", throughput_elements = 50000)]
-fn aecr_cache_open_50k(b: &mut Bencher) {
+#[flux::bench(group = "ifcr_cache_50k", throughput_elements = 50000)]
+fn ifcr_cache_open_50k(b: &mut Bencher) {
     let Ok((step_bytes, _)) = synthesize_50k_ifc4x3_step() else {
         return;
     };
     let cache_path = temp_cache_path("open");
     let _guard = TempFileGuard(cache_path.clone());
-    if AecrCacheWriter::write_from_step_bytes(&step_bytes, &cache_path).is_err() {
+    if IfcrCacheWriter::write_from_step_bytes(&step_bytes, &cache_path).is_err() {
         return;
     }
 
-    b.iter(|| AecrCacheReader::open(&cache_path).map(|reader| reader.len()));
+    b.iter(|| IfcrCacheReader::open(&cache_path).map(|reader| reader.len()));
 }
 
-#[flux::bench(group = "aecr_cache_50k", throughput_elements = 100)]
-fn aecr_cache_hydrate_100(b: &mut Bencher) {
+#[flux::bench(group = "ifcr_cache_50k", throughput_elements = 100)]
+fn ifcr_cache_hydrate_100(b: &mut Bencher) {
     let Ok((step_bytes, guids)) = synthesize_50k_ifc4x3_step() else {
         return;
     };
     let cache_path = temp_cache_path("hydrate");
     let _guard = TempFileGuard(cache_path.clone());
-    if AecrCacheWriter::write_from_step_bytes(&step_bytes, &cache_path).is_err() {
+    if IfcrCacheWriter::write_from_step_bytes(&step_bytes, &cache_path).is_err() {
         return;
     }
-    let Ok(mut reader) = AecrCacheReader::open(&cache_path) else {
+    let Ok(mut reader) = IfcrCacheReader::open(&cache_path) else {
         return;
     };
 

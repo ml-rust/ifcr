@@ -61,7 +61,7 @@ thiserror = { workspace = true }
 fluxbench = "0.2"
 
 [[bench]]
-name = "aecr_cache_50k"
+name = "ifcr_cache_50k"
 harness = false
 test = false
 

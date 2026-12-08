@@ -9,17 +9,17 @@ use crate::error::GeomError;
 use crate::mesh::{HostMeshChunk, MeshBuffer};
 use crate::transforms::validate_float_compute_dtype;
 
-/// Magic header bytes identifying `.aecr-cache` mesh archive files.
-pub const CACHE_MAGIC: [u8; 4] = *b"AECR";
+/// Magic header bytes identifying `.ifcr-cache` mesh archive files.
+pub const CACHE_MAGIC: [u8; 4] = *b"IFCR";
 
 /// Current binary format version for [`MeshCache`].
 pub const CACHE_FORMAT_VERSION: u32 = 1;
 
-/// Zero-copy `rkyv 0.8` serializable geometry cache for `.aecr-cache` files.
+/// Zero-copy `rkyv 0.8` serializable geometry cache for `.ifcr-cache` files.
 #[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct MeshCache {
-    /// Archive magic bytes (`*b"AECR"`).
+    /// Archive magic bytes (`*b"IFCR"`).
     pub magic: [u8; 4],
     /// Archive format version (`1`).
     pub format_version: u32,
@@ -314,7 +314,7 @@ pub fn access_mesh_cache(
     Ok(archived)
 }
 
-/// Validates `bytes` as an `.aecr-cache` archive and uploads it to `device` as a [`MeshBuffer`],
+/// Validates `bytes` as an `.ifcr-cache` archive and uploads it to `device` as a [`MeshBuffer`],
 /// returning `(buffer, origin_shift_m)`.
 pub fn load_mesh_buffer<R: Runtime<DType = DType>>(
     bytes: &[u8],

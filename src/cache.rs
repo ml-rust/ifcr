@@ -1,4 +1,4 @@
-//! Streaming `.aecr-cache` binary archive with fast preview index and lazy per-element hydration.
+//! Streaming `.ifcr-cache` binary archive with fast preview index and lazy per-element hydration.
 //!
 //! Uses buffered `std::fs::File` with `Seek`/`Read` random access and zero `unsafe` code.
 
@@ -21,10 +21,10 @@ use rayon::prelude::*;
 use crate::error::IfcError;
 use crate::zip::crc32_ieee;
 
-/// Eight-byte magic header identifying a streaming `.aecr-cache` archive.
-pub const STREAMING_CACHE_MAGIC: [u8; 8] = *b"AECRCACH";
+/// Eight-byte magic header identifying a streaming `.ifcr-cache` archive.
+pub const STREAMING_CACHE_MAGIC: [u8; 8] = *b"IFCRCACH";
 
-/// Current binary format version for the streaming `.aecr-cache` archive.
+/// Current binary format version for the streaming `.ifcr-cache` archive.
 pub const STREAMING_CACHE_VERSION: u32 = 1;
 
 const HEADER_SIZE: usize = 40;
@@ -40,7 +40,7 @@ const IDENTITY_MAT4: [f64; 16] = [
     0.0, 0.0, 0.0, 1.0,
 ];
 
-/// Compact per-element index record stored in the `.aecr-cache` preview index section.
+/// Compact per-element index record stored in the `.ifcr-cache` preview index section.
 #[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct CachedElementIndex {
@@ -124,7 +124,7 @@ pub struct CachedElementPayload {
     pub raw_step_record: Vec<u8>,
 }
 
-/// Summary statistics returned after writing a streaming `.aecr-cache` file.
+/// Summary statistics returned after writing a streaming `.ifcr-cache` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheBuildReport {
     /// Number of indexed IFC elements written to the cache.
@@ -137,12 +137,12 @@ pub struct CacheBuildReport {
     pub payload_bytes: u64,
 }
 
-/// Streaming writer that builds `.aecr-cache` archives from ISO 10303-21 STEP bytes.
-pub struct AecrCacheWriter;
+/// Streaming writer that builds `.ifcr-cache` archives from ISO 10303-21 STEP bytes.
+pub struct IfcrCacheWriter;
 
-impl AecrCacheWriter {
+impl IfcrCacheWriter {
     /// Parses `step_bytes`, extracts preview AABBs, world placements, and properties in parallel,
-    /// and writes a checksummed `.aecr-cache` archive to `out_path`.
+    /// and writes a checksummed `.ifcr-cache` archive to `out_path`.
     pub fn write_from_step_bytes(
         step_bytes: &[u8],
         out_path: &Path,
@@ -182,15 +182,15 @@ impl AecrCacheWriter {
     }
 }
 
-/// Streaming reader for `.aecr-cache` files using buffered `Seek`/`Read` random access.
-pub struct AecrCacheReader {
+/// Streaming reader for `.ifcr-cache` files using buffered `Seek`/`Read` random access.
+pub struct IfcrCacheReader {
     file: File,
     entries: Vec<CachedElementIndex>,
     by_global_id: HashMap<String, usize>,
 }
 
-impl AecrCacheReader {
-    /// Opens an `.aecr-cache` file, validates header and index checksums, and loads only the
+impl IfcrCacheReader {
+    /// Opens an `.ifcr-cache` file, validates header and index checksums, and loads only the
     /// preview index table without reading element payloads.
     pub fn open(path: &Path) -> Result<Self, IfcError> {
         let mut file = File::open(path)?;
@@ -1036,7 +1036,7 @@ mod tests {
     use ifcr_schema::{ElementArgs, IfcModelBuilder, IfcModelConfig, PropertySpec};
 
     use super::{
-        AecrCacheReader, AecrCacheWriter, CachedPropertyValue, HEADER_SIZE, STREAMING_CACHE_MAGIC,
+        CachedPropertyValue, HEADER_SIZE, IfcrCacheReader, IfcrCacheWriter, STREAMING_CACHE_MAGIC,
     };
     use crate::error::IfcError;
     use crate::zip::crc32_ieee;
@@ -1044,7 +1044,7 @@ mod tests {
     fn temp_cache_path(label: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
         let pid = std::process::id();
-        p.push(format!("ifcr_cache_unit_{label}_{pid}.aecr-cache"));
+        p.push(format!("ifcr_cache_unit_{label}_{pid}.ifcr-cache"));
         p
     }
 
@@ -1084,11 +1084,11 @@ mod tests {
 
         let step_str = model.to_step_string()?;
         let path = temp_cache_path("roundtrip");
-        let report = AecrCacheWriter::write_from_step_bytes(step_str.as_bytes(), &path)?;
+        let report = IfcrCacheWriter::write_from_step_bytes(step_str.as_bytes(), &path)?;
         assert_eq!(report.element_count, 1);
         assert!(report.total_bytes > HEADER_SIZE as u64);
 
-        let mut reader = AecrCacheReader::open(&path)?;
+        let mut reader = IfcrCacheReader::open(&path)?;
         assert_eq!(reader.len(), 1);
         let entry = reader.entries().first().ok_or("missing entry")?.clone();
         assert_eq!(entry.entity_type, "IFCWALL");
@@ -1127,12 +1127,12 @@ mod tests {
             f.write_all(b"BADMAGIC")?;
         }
         assert!(matches!(
-            AecrCacheReader::open(&bad_magic_path),
+            IfcrCacheReader::open(&bad_magic_path),
             Err(IfcError::Cache { .. })
         ));
 
         // Verify valid magic constant.
-        assert_eq!(&STREAMING_CACHE_MAGIC, b"AECRCACH");
+        assert_eq!(&STREAMING_CACHE_MAGIC, b"IFCRCACH");
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&bad_magic_path);

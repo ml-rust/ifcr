@@ -1,4 +1,4 @@
-//! 50,000-element IFC4.3 ADD2 streaming `.aecr-cache` functional integrity and corruption test suite.
+//! 50,000-element IFC4.3 ADD2 streaming `.ifcr-cache` functional integrity and corruption test suite.
 
 #![forbid(unsafe_code)]
 
@@ -8,7 +8,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use ifcr::schema::IfcGuid;
-use ifcr::{AecrCacheReader, AecrCacheWriter, CachedPropertyValue, IfcError};
+use ifcr::{CachedPropertyValue, IfcError, IfcrCacheReader, IfcrCacheWriter};
 
 const ELEMENT_COUNT: usize = 50_000;
 const SAMPLE_COUNT: usize = 100;
@@ -237,7 +237,7 @@ fn synthesize_50k_ifc4x3_step()
 fn temp_path(suffix: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     let pid = std::process::id();
-    p.push(format!("ifcr_bench_50k_{suffix}_{pid}.aecr-cache"));
+    p.push(format!("ifcr_bench_50k_{suffix}_{pid}.ifcr-cache"));
     p
 }
 
@@ -247,14 +247,14 @@ fn streaming_50k_ifc4x3_cache_integrity() -> Result<(), Box<dyn std::error::Erro
     assert_eq!(expected.len(), ELEMENT_COUNT);
 
     let cache_path = temp_path("main");
-    let report = AecrCacheWriter::write_from_step_bytes(&step_bytes, &cache_path)?;
+    let report = IfcrCacheWriter::write_from_step_bytes(&step_bytes, &cache_path)?;
 
     assert_eq!(report.element_count, ELEMENT_COUNT);
     assert!(report.total_bytes > report.index_bytes);
     assert!(report.payload_bytes > 0);
 
     // Reopen from disk: fast preview open reads only header + index table.
-    let mut reader = AecrCacheReader::open(&cache_path)?;
+    let mut reader = IfcrCacheReader::open(&cache_path)?;
 
     assert_eq!(reader.len(), ELEMENT_COUNT);
 
@@ -308,7 +308,7 @@ fn streaming_50k_ifc4x3_cache_integrity() -> Result<(), Box<dyn std::error::Erro
         f.write_all(b"CORRUPT!")?;
     }
     assert!(matches!(
-        AecrCacheReader::open(&bad_magic_path),
+        IfcrCacheReader::open(&bad_magic_path),
         Err(IfcError::Cache { .. })
     ));
 
@@ -320,7 +320,7 @@ fn streaming_50k_ifc4x3_cache_integrity() -> Result<(), Box<dyn std::error::Erro
         f.set_len(report.total_bytes / 2)?;
     }
     assert!(matches!(
-        AecrCacheReader::open(&truncated_path),
+        IfcrCacheReader::open(&truncated_path),
         Err(IfcError::Cache { .. })
     ));
 
@@ -339,7 +339,7 @@ fn streaming_50k_ifc4x3_cache_integrity() -> Result<(), Box<dyn std::error::Erro
         f.seek(SeekFrom::Start(target_offset + 6))?;
         f.write_all(&[0xFF, 0x00, 0xAA])?;
     }
-    let mut tampered_reader = AecrCacheReader::open(&tampered_payload_path)?;
+    let mut tampered_reader = IfcrCacheReader::open(&tampered_payload_path)?;
     assert!(matches!(
         tampered_reader.hydrate_element(&target_guid),
         Err(IfcError::Cache { .. })

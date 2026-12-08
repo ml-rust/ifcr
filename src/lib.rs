@@ -5,8 +5,8 @@ pub mod error;
 pub mod zip;
 
 pub use cache::{
-    AecrCacheReader, AecrCacheWriter, CacheBuildReport, CachedElementIndex, CachedElementPayload,
-    CachedProperty, CachedPropertySet, CachedPropertyValue, STREAMING_CACHE_MAGIC,
+    CacheBuildReport, CachedElementIndex, CachedElementPayload, CachedProperty, CachedPropertySet,
+    CachedPropertyValue, IfcrCacheReader, IfcrCacheWriter, STREAMING_CACHE_MAGIC,
     STREAMING_CACHE_VERSION,
 };
 pub use error::IfcError;

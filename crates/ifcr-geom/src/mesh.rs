@@ -467,7 +467,7 @@ where
     Ok(client.cat(&[&min_xyz, &max_xyz], 1)?)
 }
 
-/// CPU-staged flat tessellation output ready for GPU upload or `.aecr-cache` serialization.
+/// CPU-staged flat tessellation output ready for GPU upload or `.ifcr-cache` serialization.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HostMeshChunk {
     /// Flat `f32` vertex positions `[x0, y0, z0, ...]` in meters (`3 * N`).

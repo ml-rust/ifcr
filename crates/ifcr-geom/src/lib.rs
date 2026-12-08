@@ -1,4 +1,4 @@
-//! Fast IFC extrusion/mesh tessellation, `numr` GPU transforms, and `.aecr-cache` storage.
+//! Fast IFC extrusion/mesh tessellation, `numr` GPU transforms, and `.ifcr-cache` storage.
 
 mod boolean;
 mod brep;

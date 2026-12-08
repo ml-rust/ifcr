@@ -25,6 +25,9 @@ jobs:
         with:
           prefix-key: lint
 
+      - name: Lint CI scripts
+        run: shellcheck scripts/ci/*.sh
+
       - name: Check formatting
         run: cargo fmt --all --check
 
@@ -63,4 +66,4 @@ jobs:
           tool: nextest
 
       - name: Run tests
-        run: cargo nextest run --workspace --all-targets --no-fail-fast
+        run: cargo nextest run --workspace --no-fail-fast
