@@ -7,6 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
+### Added
+
+- `ifcr-schema`: add `IfcSchemaVersion::Ifc2x3` (`IFC2X3`, `IFC2X3_TC1`) detection and metadata support alongside IFC4 and IFC4.3. Handle the new enum variant in exhaustive matches.
+- `ifcr`: add 100-model multi-schema IFC corpus integration harness (`tests/ifc_corpus_100.rs`) covering 10 archetypes across IFC2x3, IFC4, and IFC4.3 with zero silent drops, deterministic GUIDs, and bounded reader streaming parity.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
