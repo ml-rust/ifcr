@@ -386,4 +386,39 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn extracts_ifc2x3_wall_and_transport_metadata() -> Result<(), Box<dyn std::error::Error>> {
+        let step = concat!(
+            "ISO-10303-21;\n",
+            "HEADER;\n",
+            "FILE_DESCRIPTION(('ViewDefinition [CoordinationView_V2.0]'),'2;1');\n",
+            "FILE_NAME('legacy.ifc','2026-01-01T00:00:00',('A'),('O'),'P','O','A');\n",
+            "FILE_SCHEMA(('IFC2X3'));\n",
+            "ENDSEC;\n",
+            "DATA;\n",
+            "#10 = IFCWALLSTANDARDCASE('0000000000000000000010', $, 'LegacyWall', $, 'Partition', $, $, 'W-2X3');\n",
+            "#11 = IFCTRANSPORTELEMENT('0000000000000000000011', $, 'Lift-1', $, $, $, $, 'T-01', .ELEVATOR.);\n",
+            "ENDSEC;\n",
+            "END-ISO-10303-21;\n",
+        )
+        .as_bytes();
+
+        let index = index_bytes(step, &ScanLimits::default())?;
+        assert_eq!(
+            crate::IfcSchemaVersion::from_header(&index.header)?,
+            crate::IfcSchemaVersion::Ifc2x3
+        );
+        let wall_meta = extract_element_metadata(step, &index, 10)?;
+        assert_eq!(wall_meta.entity_type, "IFCWALLSTANDARDCASE");
+        assert_eq!(wall_meta.tag.as_deref(), Some("W-2X3"));
+        assert_eq!(wall_meta.predefined_type, None);
+
+        let lift_meta = extract_element_metadata(step, &index, 11)?;
+        assert_eq!(lift_meta.entity_type, "IFCTRANSPORTELEMENT");
+        assert_eq!(lift_meta.tag.as_deref(), Some("T-01"));
+        assert_eq!(lift_meta.predefined_type, None);
+
+        Ok(())
+    }
 }

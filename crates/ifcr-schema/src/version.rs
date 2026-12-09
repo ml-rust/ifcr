@@ -5,6 +5,8 @@ use crate::error::SchemaError;
 /// Supported IFC schema versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IfcSchemaVersion {
+    /// IFC2x3 TC1 (ISO/PAS 16739:2005).
+    Ifc2x3,
     /// IFC4 ADD2 TC1 (ISO 16739-1:2018).
     Ifc4Add2Tc1,
     /// IFC4.3 ADD2 (ISO 16739-1:2024).
@@ -14,8 +16,8 @@ pub enum IfcSchemaVersion {
 impl IfcSchemaVersion {
     /// Parses the supported IFC schema version from a STEP Part 21 `HEADER` section.
     ///
-    /// Matches `FILE_SCHEMA` identifiers case-insensitively against IFC4 and IFC4.3 tokens and
-    /// rejects unsupported or conflicting schema identifiers.
+    /// Matches `FILE_SCHEMA` identifiers case-insensitively against IFC2x3, IFC4, and IFC4.3
+    /// tokens and rejects unsupported or conflicting schema identifiers.
     pub fn from_header(header: &Header) -> Result<Self, SchemaError> {
         let ids = &header.file_schema.schema_identifiers;
         if ids.is_empty() {
@@ -50,6 +52,7 @@ impl IfcSchemaVersion {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Ifc2x3 => "IFC2X3",
             Self::Ifc4Add2Tc1 => "IFC4",
             Self::Ifc4x3Add2 => "IFC4X3_ADD2",
         }
@@ -58,7 +61,9 @@ impl IfcSchemaVersion {
 
 fn classify_schema_id(raw: &str) -> Option<IfcSchemaVersion> {
     let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("IFC4")
+    if trimmed.eq_ignore_ascii_case("IFC2X3") || trimmed.eq_ignore_ascii_case("IFC2X3_TC1") {
+        Some(IfcSchemaVersion::Ifc2x3)
+    } else if trimmed.eq_ignore_ascii_case("IFC4")
         || trimmed.eq_ignore_ascii_case("IFC4_ADD1")
         || trimmed.eq_ignore_ascii_case("IFC4_ADD2")
         || trimmed.eq_ignore_ascii_case("IFC4_ADD2_TC1")
@@ -95,7 +100,17 @@ mod tests {
     }
 
     #[test]
-    fn detects_ifc4_and_ifc4x3_case_insensitively() -> Result<(), Box<dyn std::error::Error>> {
+    fn detects_ifc2x3_ifc4_and_ifc4x3_case_insensitively() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert_eq!(
+            IfcSchemaVersion::from_header(&make_header(&["IFC2X3"]))?,
+            IfcSchemaVersion::Ifc2x3
+        );
+        assert_eq!(
+            IfcSchemaVersion::from_header(&make_header(&["ifc2x3_tc1"]))?,
+            IfcSchemaVersion::Ifc2x3
+        );
+        assert_eq!(IfcSchemaVersion::Ifc2x3.as_str(), "IFC2X3");
         assert_eq!(
             IfcSchemaVersion::from_header(&make_header(&["IFC4"]))?,
             IfcSchemaVersion::Ifc4Add2Tc1
@@ -112,6 +127,7 @@ mod tests {
             IfcSchemaVersion::from_header(&make_header(&["ifc4x3_add2"]))?,
             IfcSchemaVersion::Ifc4x3Add2
         );
+        assert_ne!(IfcSchemaVersion::Ifc2x3, IfcSchemaVersion::Ifc4Add2Tc1);
         assert_ne!(IfcSchemaVersion::Ifc4Add2Tc1, IfcSchemaVersion::Ifc4x3Add2);
         Ok(())
     }
@@ -120,8 +136,9 @@ mod tests {
     fn rejects_unsupported_and_empty_schemas() {
         for bad in [
             &[][..],
-            &["IFC2X3"][..],
+            &["IFC1X0"][..],
             &["IFC4X1"][..],
+            &["IFC2X3", "IFC4"][..],
             &["IFC4", "IFC4X3"][..],
         ] {
             assert!(matches!(
